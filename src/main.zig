@@ -1,71 +1,68 @@
 const std = @import("std");
 const Io = std.Io;
-
 const uush = @import("uush");
 
 pub fn main(init: std.process.Init) !void {
-    // Prints to stderr, unbuffered, ignoring potential errors.
-    std.debug.print("All your {s} are belong to us.\n", .{"codebase"});
+    const io = init.io;
+    const alloc = init.gpa;
+    const arena = init.arena.allocator();
 
-    // This is appropriate for anything that lives as long as the process.
-    const arena: std.mem.Allocator = init.arena.allocator();
-
-    // Accessing command line arguments:
     const args = try init.minimal.args.toSlice(arena);
-    for (args) |arg| {
-        std.log.info("arg: {s}", .{arg});
+    const stdin_tty = Io.File.stdin().isTty(io) catch false;
+    const stdout_tty = Io.File.stdout().isTty(io) catch false;
+
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    const stdout = &stdout_file_writer.interface;
+
+    var sh = uush.shell.Shell.init(alloc, io, init.environ_map, stdout_tty);
+    defer sh.deinit();
+
+    // Non-interactive `-c <command>` mode
+    if (args.len >= 3 and std.mem.eql(u8, args[1], "-c")) {
+        _ = try sh.executeLine(args[2], stdout);
+        if (sh.last_exit_code != 0) std.process.exit(sh.last_exit_code);
+        return;
     }
 
-    // In order to do I/O operations need an `Io` instance.
-    const io = init.io;
+    if (stdin_tty and stdout_tty) {
+        try sh.printBanner(stdout);
+    }
 
-    // Stdout is for the actual output of your application, for example if you
-    // are implementing gzip, then only the compressed bytes should be sent to
-    // stdout, not any debugging messages.
-    var stdout_buffer: [1024]u8 = undefined;
-    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const stdout_writer = &stdout_file_writer.interface;
+    var stdin_buf: [4096]u8 = undefined;
+    var stdin_file_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
+    const stdin = &stdin_file_reader.interface;
 
-    try uush.printAnotherMessage(stdout_writer);
+    while (true) {
+        if (stdin_tty and stdout_tty) {
+            try sh.printPrompt(stdout);
+        }
 
-    try stdout_writer.flush(); // Don't forget to flush!
-}
+        const line = stdin.takeDelimiter('\n') catch |err| switch (err) {
+            error.StreamTooLong => {
+                std.debug.print("uush: input line too long\n", .{});
+                continue;
+            },
+            error.ReadFailed => break,
+        };
 
-test "simple test" {
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(i32) = .empty;
-    defer list.deinit(gpa); // Try commenting this out and see if zig detects the memory leak!
-    try list.append(gpa, 42);
-    try std.testing.expectEqual(@as(i32, 42), list.pop());
-}
+        if (line == null) {
+            if (stdin_tty and stdout_tty) {
+                try stdout.writeByte('\n');
+                try stdout.flush();
+            }
+            break;
+        }
 
-test "fuzz example" {
-    try std.testing.fuzz({}, testOne, .{});
-}
+        const should_exit = sh.executeLine(line.?, stdout) catch |err| {
+            std.debug.print("uush: error: {s}\n", .{@errorName(err)});
+            sh.last_exit_code = 1;
+            continue;
+        };
+        if (should_exit) break;
+    }
 
-fn testOne(context: void, smith: *std.testing.Smith) !void {
-    _ = context;
-    // Try passing `--fuzz` to `zig build test` and see if it manages to fail this test case!
-
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(gpa);
-    while (!smith.eos()) switch (smith.value(enum { add_data, dup_data })) {
-        .add_data => {
-            const slice = try list.addManyAsSlice(gpa, smith.value(u4));
-            smith.bytes(slice);
-        },
-        .dup_data => {
-            if (list.items.len == 0) continue;
-            if (list.items.len > std.math.maxInt(u32)) return error.SkipZigTest;
-            const len = smith.valueRangeAtMost(u32, 1, @min(32, list.items.len));
-            const off = smith.valueRangeAtMost(u32, 0, @intCast(list.items.len - len));
-            try list.appendSlice(gpa, list.items[off..][0..len]);
-            try std.testing.expectEqualSlices(
-                u8,
-                list.items[off..][0..len],
-                list.items[list.items.len - len ..],
-            );
-        },
-    };
+    if (sh.last_exit_code != 0) {
+        std.process.exit(sh.last_exit_code);
+    }
 }
