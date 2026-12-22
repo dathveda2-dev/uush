@@ -2,7 +2,9 @@ const std = @import("std");
 const Io = std.Io;
 const types = @import("types.zig");
 const parser = @import("parser.zig");
-const expr = @import("expr.zig");
+const providers_sys = @import("providers_sys.zig");
+const providers_fs = @import("providers_fs.zig");
+const lang = @import("lang.zig");
 
 const Value = types.Value;
 const Field = types.Field;
@@ -14,9 +16,10 @@ pub const ExecContext = struct {
     allocator: std.mem.Allocator,
     io: Io,
     environ: *const std.process.Environ.Map,
+    vars: *lang.VarStore,
 };
 
-// --- Reflected Type Descriptors ---
+// --- Core Reflected Type Descriptors ---
 
 pub const cmdlet_type: TypeInfo = .{
     .id = .cmdlet,
@@ -62,19 +65,6 @@ pub const process_type: TypeInfo = .{
     },
 };
 
-pub const file_item_type: TypeInfo = .{
-    .id = .file_item,
-    .name = "Linux.FileItem",
-    .summary = "Directory entry read directly via std.Io.Dir.",
-    .default_props = &.{ "Kind", "Name", "SizeBytes" },
-    .properties = &.{
-        .{ .name = "Kind", .type_name = "String", .doc = "Entry kind (file, directory, sym_link, ...)" },
-        .{ .name = "Name", .type_name = "String", .doc = "Base name" },
-        .{ .name = "SizeBytes", .type_name = "UInt64", .doc = "File size in bytes" },
-        .{ .name = "Path", .type_name = "String", .doc = "Relative or full path" },
-    },
-};
-
 pub const env_var_type: TypeInfo = .{
     .id = .env_var,
     .name = "Linux.EnvVar",
@@ -96,6 +86,7 @@ pub const location_type: TypeInfo = .{
     },
 };
 
+// Core cmdlets owned directly by cmdlets.zig (FS, Sys, and Lang cmdlets live in their modules).
 pub const registry_cmdlets = [_]CmdletInfo{
     .{
         .verb = .Get,
@@ -148,18 +139,6 @@ pub const registry_cmdlets = [_]CmdletInfo{
     },
     .{
         .verb = .Get,
-        .noun = "ChildItem",
-        .full_name = "Get-ChildItem",
-        .aliases = &.{ "ls", "dir", "gci" },
-        .summary = "Lists items in a directory as typed FileItem objects.",
-        .params = &.{
-            .{ .name = "Path", .short = 'p', .type_name = "String", .positional = 0, .doc = "Target directory path (default '.')" },
-        },
-        .output_type = .file_item,
-        .example = "Get-ChildItem -Path . | Sort-Object -Property SizeBytes -Descending",
-    },
-    .{
-        .verb = .Get,
         .noun = "Location",
         .full_name = "Get-Location",
         .aliases = &.{ "pwd", "gl" },
@@ -209,11 +188,12 @@ pub const registry_cmdlets = [_]CmdletInfo{
         .noun = "Object",
         .full_name = "Select-Object",
         .aliases = &.{"select"},
-        .summary = "Projects properties or slices the first/last N objects.",
+        .summary = "Projects properties, deduplicates (-Unique), or slices the first/last N objects.",
         .params = &.{
             .{ .name = "Property", .type_name = "String[]", .doc = "Comma-separated or space-separated property names" },
             .{ .name = "First", .type_name = "Int64", .doc = "Keep only the first N objects" },
             .{ .name = "Last", .type_name = "Int64", .doc = "Keep only the last N objects" },
+            .{ .name = "Unique", .type_name = "Switch", .doc = "Keep only distinct items (by selected property or full value)" },
         },
         .output_type = .any,
         .example = "Get-Process | Select-Object -First 5 -Property Pid, Name, MemoryBytes",
@@ -227,6 +207,7 @@ pub const registry_cmdlets = [_]CmdletInfo{
         .params = &.{
             .{ .name = "Property", .type_name = "String", .positional = 0, .doc = "Property name to sort by" },
             .{ .name = "Descending", .type_name = "Switch", .doc = "Sort descending" },
+            .{ .name = "Unique", .type_name = "Switch", .doc = "Remove adjacent duplicates after sorting" },
         },
         .output_type = .any,
         .example = "Get-Process | Sort-Object -Property MemoryBytes -Descending",
@@ -273,23 +254,95 @@ pub const registry_cmdlets = [_]CmdletInfo{
     },
 };
 
+/// Unified Reflection Registry across all built-in modules.
+pub const all_cmdlet_lists = [_][]const CmdletInfo{
+    &registry_cmdlets,
+    &providers_sys.sys_cmdlets,
+    &providers_fs.fs_cmdlets,
+    &lang.lang_cmdlets,
+};
+
+/// Unified TypeInfo catalog for `$_.` and `-Property` reflection & completion.
+pub const all_type_infos = [_]*const TypeInfo{
+    &cmdlet_type,
+    &member_type,
+    &process_type,
+    &env_var_type,
+    &location_type,
+    &providers_sys.net_adapter_type,
+    &providers_sys.net_connection_type,
+    &providers_sys.disk_type,
+    &providers_sys.mount_type,
+    &providers_sys.system_info_type,
+    &providers_sys.service_type,
+    &providers_sys.stop_process_result_type,
+    &providers_fs.file_item_type,
+    &providers_fs.text_line_type,
+    &providers_fs.match_info_type,
+    &lang.variable_type,
+    &lang.measure_type,
+    &lang.group_type,
+};
+
 pub fn findCmdlet(name: []const u8) ?*const CmdletInfo {
-    for (&registry_cmdlets) |*c| {
-        if (std.ascii.eqlIgnoreCase(c.full_name, name)) return c;
-        for (c.aliases) |a| {
-            if (std.ascii.eqlIgnoreCase(a, name)) return c;
+    for (all_cmdlet_lists) |list| {
+        for (list) |*c| {
+            if (std.ascii.eqlIgnoreCase(c.full_name, name)) return c;
+            for (c.aliases) |a| {
+                if (std.ascii.eqlIgnoreCase(a, name)) return c;
+            }
         }
     }
     return null;
 }
 
+/// Checks whether a parameter name (without leading `-`) is a known parameter of `info`.
+pub fn hasParam(info: *const CmdletInfo, param_name: []const u8) bool {
+    for (info.params) |p| {
+        if (std.ascii.eqlIgnoreCase(p.name, param_name)) return true;
+        if (p.short) |s| {
+            if (param_name.len == 1 and std.ascii.toLower(param_name[0]) == std.ascii.toLower(s)) return true;
+        }
+    }
+    return false;
+}
+
 pub fn executeCmdlet(
     ctx: *ExecContext,
+    invoked_name: []const u8,
     info: *const CmdletInfo,
     args: []const Arg,
     input: []const Value,
     result: *types.PipelineResult,
 ) !void {
+    // Clear upstream Select-Object column projection whenever a stage transforms into a new object type
+    const preserves_shape =
+        std.ascii.eqlIgnoreCase(info.full_name, "Where-Object") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Sort-Object") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Select-Object") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Format-Table") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Format-List") or
+        std.ascii.eqlIgnoreCase(info.full_name, "ConvertTo-Json") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Tee-Object");
+    if (!preserves_shape) {
+        result.selected_props = &.{};
+    }
+
+    // 1. Check modular providers first
+    if (try providers_sys.execute(ctx.allocator, ctx.io, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_fs.execute(ctx.allocator, ctx.io, invoked_name, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try lang.execute(ctx.allocator, ctx.io, ctx.vars, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+
+    // 2. Core cmdlets
     if (std.ascii.eqlIgnoreCase(info.full_name, "Get-Command")) {
         result.values = try cmdGetCommand(ctx, args);
     } else if (std.ascii.eqlIgnoreCase(info.full_name, "Get-Member")) {
@@ -299,8 +352,6 @@ pub fn executeCmdlet(
         result.output_mode = .list;
     } else if (std.ascii.eqlIgnoreCase(info.full_name, "Get-Process")) {
         result.values = try cmdGetProcess(ctx, args);
-    } else if (std.ascii.eqlIgnoreCase(info.full_name, "Get-ChildItem")) {
-        result.values = try cmdGetChildItem(ctx, args);
     } else if (std.ascii.eqlIgnoreCase(info.full_name, "Get-Location")) {
         result.values = try cmdGetLocation(ctx);
     } else if (std.ascii.eqlIgnoreCase(info.full_name, "Set-Location")) {
@@ -358,6 +409,11 @@ fn firstPositional(args: []const Arg) ?[]const u8 {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (args[i].kind == .param) {
+            if (std.ascii.eqlIgnoreCase(args[i].text, "Descending") or
+                std.ascii.eqlIgnoreCase(args[i].text, "Unique"))
+            {
+                continue;
+            }
             if (i + 1 < args.len and args[i + 1].kind != .param) i += 1;
             continue;
         }
@@ -373,35 +429,37 @@ fn cmdGetCommand(ctx: *ExecContext, args: []const Arg) ![]const Value {
     const noun_pat = getParamValue(args, "Noun", null);
 
     var out: std.ArrayList(Value) = .empty;
-    for (registry_cmdlets) |c| {
-        if (verb_pat) |vp| {
-            if (!types.wildMatch(vp, c.verb.asText())) continue;
-        }
-        if (noun_pat) |np| {
-            if (!types.wildMatch(np, c.noun)) continue;
-        }
-        if (name_pat) |pat| {
-            var matched = types.wildMatch(pat, c.full_name);
-            if (!matched) {
-                for (c.aliases) |al| {
-                    if (types.wildMatch(pat, al)) {
-                        matched = true;
-                        break;
+    for (all_cmdlet_lists) |list| {
+        for (list) |c| {
+            if (verb_pat) |vp| {
+                if (!types.wildMatch(vp, c.verb.asText())) continue;
+            }
+            if (noun_pat) |np| {
+                if (!types.wildMatch(np, c.noun)) continue;
+            }
+            if (name_pat) |pat| {
+                var matched = types.wildMatch(pat, c.full_name);
+                if (!matched) {
+                    for (c.aliases) |al| {
+                        if (types.wildMatch(pat, al)) {
+                            matched = true;
+                            break;
+                        }
                     }
                 }
+                if (!matched) continue;
             }
-            if (!matched) continue;
-        }
 
-        const aliases_str = try std.mem.join(a, ", ", c.aliases);
-        const fields = try a.alloc(Field, 6);
-        fields[0] = .{ .name = "Verb", .value = .{ .string = c.verb.asText() } };
-        fields[1] = .{ .name = "Name", .value = .{ .string = c.full_name } };
-        fields[2] = .{ .name = "Noun", .value = .{ .string = c.noun } };
-        fields[3] = .{ .name = "Aliases", .value = .{ .string = aliases_str } };
-        fields[4] = .{ .name = "OutputType", .value = .{ .string = @tagName(c.output_type) } };
-        fields[5] = .{ .name = "Summary", .value = .{ .string = c.summary } };
-        try out.append(a, .{ .object = .{ .type_info = &cmdlet_type, .fields = fields } });
+            const aliases_str = try std.mem.join(a, ", ", c.aliases);
+            const fields = try a.alloc(Field, 6);
+            fields[0] = .{ .name = "Verb", .value = .{ .string = c.verb.asText() } };
+            fields[1] = .{ .name = "Name", .value = .{ .string = c.full_name } };
+            fields[2] = .{ .name = "Noun", .value = .{ .string = c.noun } };
+            fields[3] = .{ .name = "Aliases", .value = .{ .string = aliases_str } };
+            fields[4] = .{ .name = "OutputType", .value = .{ .string = @tagName(c.output_type) } };
+            fields[5] = .{ .name = "Summary", .value = .{ .string = c.summary } };
+            try out.append(a, .{ .object = .{ .type_info = &cmdlet_type, .fields = fields } });
+        }
     }
     return out.toOwnedSlice(a);
 }
@@ -496,7 +554,7 @@ fn cmdGetProcess(ctx: *ExecContext, args: []const Arg) ![]const Value {
         }
 
         const status_path = try std.fmt.allocPrint(a, "/proc/{d}/status", .{pid});
-        const status_text = readSmallFile(a, ctx.io, status_path, 8192) catch continue;
+        const status_text = readVirtualFile(a, ctx.io, status_path, 8192) catch continue;
 
         var proc_name: []const u8 = "";
         var proc_state: []const u8 = "";
@@ -525,7 +583,7 @@ fn cmdGetProcess(ctx: *ExecContext, args: []const Arg) ![]const Value {
         }
 
         const cmdline_path = try std.fmt.allocPrint(a, "/proc/{d}/cmdline", .{pid});
-        const raw_cmd = readSmallFile(a, ctx.io, cmdline_path, 1024) catch "";
+        const raw_cmd = readVirtualFile(a, ctx.io, cmdline_path, 1024) catch "";
         const cmdline = try normalizeCmdline(a, raw_cmd);
 
         const fields = try a.alloc(Field, 6);
@@ -541,15 +599,18 @@ fn cmdGetProcess(ctx: *ExecContext, args: []const Arg) ![]const Value {
     return out.toOwnedSlice(a);
 }
 
-fn readSmallFile(allocator: std.mem.Allocator, io: Io, path: []const u8, max_bytes: usize) ![]u8 {
+fn readVirtualFile(allocator: std.mem.Allocator, io: Io, path: []const u8, max_bytes: usize) ![]u8 {
     var f = try Io.Dir.openFileAbsolute(io, path, .{});
     defer f.close(io);
     const buf = try allocator.alloc(u8, max_bytes);
-    var r = Io.File.Reader.init(f, io, &.{});
-    const n = r.interface.readSliceShort(buf) catch |err| switch (err) {
-        error.ReadFailed => return err,
-    };
-    return buf[0..n];
+    var total: usize = 0;
+    while (total < max_bytes) {
+        const rc = std.os.linux.read(f.handle, buf[total..].ptr, max_bytes - total);
+        const signed: isize = @bitCast(rc);
+        if (signed <= 0) break;
+        total += @intCast(signed);
+    }
+    return buf[0..total];
 }
 
 fn normalizeCmdline(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
@@ -560,42 +621,6 @@ fn normalizeCmdline(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
         if (ch.* == 0) ch.* = ' ';
     }
     return out;
-}
-
-fn cmdGetChildItem(ctx: *ExecContext, args: []const Arg) ![]const Value {
-    const a = ctx.allocator;
-    const path = getParamValue(args, "Path", 'p') orelse firstPositional(args) orelse ".";
-
-    var dir = Io.Dir.cwd().openDir(ctx.io, path, .{ .iterate = true }) catch |err| {
-        std.debug.print("Get-ChildItem: cannot open '{s}': {s}\n", .{ path, @errorName(err) });
-        return &.{};
-    };
-    defer dir.close(ctx.io);
-
-    var out: std.ArrayList(Value) = .empty;
-    var it = dir.iterate();
-    while (try it.next(ctx.io)) |entry| {
-        const name_copy = try a.dupe(u8, entry.name);
-        const full_path = if (std.mem.eql(u8, path, "."))
-            name_copy
-        else
-            try std.fmt.allocPrint(a, "{s}/{s}", .{ path, name_copy });
-
-        var size_bytes: u64 = 0;
-        if (entry.kind == .file) {
-            if (dir.statFile(ctx.io, entry.name, .{})) |st| {
-                size_bytes = st.size;
-            } else |_| {}
-        }
-
-        const fields = try a.alloc(Field, 4);
-        fields[0] = .{ .name = "Kind", .value = .{ .string = @tagName(entry.kind) } };
-        fields[1] = .{ .name = "Name", .value = .{ .string = name_copy } };
-        fields[2] = .{ .name = "SizeBytes", .value = .{ .uint_val = size_bytes } };
-        fields[3] = .{ .name = "Path", .value = .{ .string = full_path } };
-        try out.append(a, .{ .object = .{ .type_info = &file_item_type, .fields = fields } });
-    }
-    return out.toOwnedSlice(a);
 }
 
 fn cmdGetLocation(ctx: *ExecContext) ![]const Value {
@@ -609,11 +634,15 @@ fn cmdGetLocation(ctx: *ExecContext) ![]const Value {
 }
 
 fn cmdSetLocation(ctx: *ExecContext, args: []const Arg) ![]const Value {
-    const target = getParamValue(args, "Path", 'p') orelse firstPositional(args) orelse (ctx.environ.get("HOME") orelse "/");
-    std.process.setCurrentPath(ctx.io, target) catch |err| {
-        std.debug.print("Set-Location: '{s}': {s}\n", .{ target, @errorName(err) });
-        return &.{};
-    };
+    const target_raw = getParamValue(args, "Path", 'p') orelse firstPositional(args) orelse (ctx.environ.get("HOME") orelse "/");
+    const target = if (std.mem.eql(u8, target_raw, "~"))
+        ctx.environ.get("HOME") orelse "/"
+    else if (std.mem.startsWith(u8, target_raw, "~/"))
+        try std.fmt.allocPrint(ctx.allocator, "{s}/{s}", .{ ctx.environ.get("HOME") orelse "/", target_raw[2..] })
+    else
+        target_raw;
+
+    try std.process.setCurrentPath(ctx.io, target);
     return cmdGetLocation(ctx);
 }
 
@@ -650,7 +679,7 @@ fn cmdWhereObject(ctx: *ExecContext, args: []const Arg, input: []const Value) ![
 
     var out: std.ArrayList(Value) = .empty;
     for (input) |item| {
-        if (try expr.evalFilter(a, filter, item)) {
+        if (try lang.evalExpr(a, filter, item, ctx.vars)) {
             try out.append(a, item);
         }
     }
@@ -662,6 +691,7 @@ fn cmdSelectObject(ctx: *ExecContext, args: []const Arg, input: []const Value, r
     var props: std.ArrayList([]const u8) = .empty;
     var first_n: ?usize = null;
     var last_n: ?usize = null;
+    var unique = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -677,6 +707,8 @@ fn cmdSelectObject(ctx: *ExecContext, args: []const Arg, input: []const Value, r
                     i += 1;
                     last_n = std.fmt.parseInt(usize, args[i].text, 10) catch null;
                 }
+            } else if (std.ascii.eqlIgnoreCase(p, "Unique")) {
+                unique = true;
             } else if (std.ascii.eqlIgnoreCase(p, "Property")) {
                 while (i + 1 < args.len and args[i + 1].kind != .param) {
                     i += 1;
@@ -688,19 +720,55 @@ fn cmdSelectObject(ctx: *ExecContext, args: []const Arg, input: []const Value, r
         }
     }
 
-    var slice = input;
+    var working = input;
+    if (unique) {
+        working = try deduplicateValues(a, working, props.items);
+    }
     if (first_n) |n| {
-        slice = slice[0..@min(n, slice.len)];
+        working = working[0..@min(n, working.len)];
     }
     if (last_n) |n| {
-        const start = if (n >= slice.len) 0 else slice.len - n;
-        slice = slice[start..];
+        const start = if (n >= working.len) 0 else working.len - n;
+        working = working[start..];
     }
 
     if (props.items.len > 0) {
         result.selected_props = try props.toOwnedSlice(a);
     }
-    return slice;
+    return working;
+}
+
+fn deduplicateValues(allocator: std.mem.Allocator, input: []const Value, props: []const []const u8) ![]const Value {
+    var seen = std.StringHashMap(void).init(allocator);
+    var out: std.ArrayList(Value) = .empty;
+    for (input) |item| {
+        const key = try valueKey(allocator, item, props);
+        if (!seen.contains(key)) {
+            try seen.put(key, {});
+            try out.append(allocator, item);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn valueKey(allocator: std.mem.Allocator, item: Value, props: []const []const u8) ![]const u8 {
+    if (item == .object) {
+        var key_buf: std.ArrayList(u8) = .empty;
+        if (props.len > 0) {
+            for (props, 0..) |p, idx| {
+                if (idx > 0) try key_buf.append(allocator, 0x1f);
+                const fv = item.object.getField(p) orelse Value.null_val;
+                try key_buf.appendSlice(allocator, try fv.formatValue(allocator));
+            }
+        } else {
+            for (item.object.fields, 0..) |f, idx| {
+                if (idx > 0) try key_buf.append(allocator, 0x1f);
+                try key_buf.appendSlice(allocator, try f.value.formatValue(allocator));
+            }
+        }
+        return key_buf.items;
+    }
+    return item.formatValue(allocator);
 }
 
 fn splitProps(allocator: std.mem.Allocator, list: *std.ArrayList([]const u8), raw: []const u8) !void {
@@ -715,6 +783,7 @@ fn cmdSortObject(ctx: *ExecContext, args: []const Arg, input: []const Value) ![]
     const a = ctx.allocator;
     const prop = getParamValue(args, "Property", 'p') orelse firstPositional(args) orelse "Name";
     const desc = hasSwitch(args, "Descending");
+    const unique = hasSwitch(args, "Unique");
 
     const items = try a.alloc(Value, input.len);
     @memcpy(items, input);
@@ -747,12 +816,23 @@ fn cmdSortObject(ctx: *ExecContext, args: []const Arg, input: []const Value) ![]
         .prop = prop,
         .desc = desc,
     }, SortCtx.lessThan);
+
+    if (unique) {
+        const prop_slice = [_][]const u8{prop};
+        return deduplicateValues(a, items, &prop_slice);
+    }
     return items;
 }
 
-test "reflection registry finds cmdlets case-insensitively and by alias" {
+test "unified reflection registry finds core, sys, fs, and lang cmdlets" {
     try std.testing.expect(findCmdlet("get-process") != null);
-    try std.testing.expect(findCmdlet("PS") != null);
-    try std.testing.expect(findCmdlet("gcm") != null);
+    try std.testing.expect(findCmdlet("Get-NetAdapter") != null);
+    try std.testing.expect(findCmdlet("Get-Service") != null);
+    try std.testing.expect(findCmdlet("Get-ChildItem") != null);
+    try std.testing.expect(findCmdlet("Select-String") != null);
+    try std.testing.expect(findCmdlet("Measure-Object") != null);
+    try std.testing.expect(findCmdlet("ConvertFrom-Json") != null);
+    try std.testing.expect(findCmdlet("gsv") != null);
+    try std.testing.expect(findCmdlet("from-json") != null);
     try std.testing.expect(findCmdlet("does-not-exist") == null);
 }

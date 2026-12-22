@@ -27,12 +27,20 @@ pub fn main(init: std.process.Init) !void {
 
     if (stdin_tty and stdout_tty) {
         try sh.printBanner(stdout);
-        var editor = uush.lineedit.LineEditor.init(alloc, io);
+        var editor = uush.ux.InteractiveEditor.initWithHistory(alloc, io, init.environ_map);
         defer editor.deinit();
 
         while (true) {
             const prompt_text = try sh.formatPrompt(sh.arena.allocator());
-            const line_opt = try editor.readLine(prompt_text, stdout, sh.use_color);
+            const var_names = sh.vars.listNames(sh.arena.allocator()) catch &.{};
+            const comp_src: uush.ux.CompletionSource = .{
+                .cmdlet_lists = &uush.cmdlets.all_cmdlet_lists,
+                .type_infos = &uush.cmdlets.all_type_infos,
+                .session_vars = var_names,
+                .environ = init.environ_map,
+            };
+
+            const line_opt = try editor.readLine(prompt_text, stdout, comp_src, sh.use_color);
             if (line_opt == null) break;
             const line = line_opt.?;
             defer alloc.free(line);
@@ -46,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
             if (should_exit) break;
         }
     } else {
-        var stdin_buf: [4096]u8 = undefined;
+        var stdin_buf: [8192]u8 = undefined;
         var stdin_file_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
         const stdin = &stdin_file_reader.interface;
 

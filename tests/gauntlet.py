@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""
+uush end-to-end QA gauntlet:
+  1. Big Things (full OS introspection, OpenRC/systemd, net, disk, mount, mixed pipelines, JSON)
+  2. Everyday Things (files, grep, vars, chaining, redirection, POSIX alias fallback, exit codes)
+  3. Edge Cases & Safety Guards (PID<=1, rm /, quotes, empty pipelines, malformed JSON, unicode)
+  4. Real PTY Interactive Tests (prompt protection on 50x Backspace, Tab completion on cmdlets,
+     -Params, $_.Properties, Ctrl+C recovery, Ctrl+D clean exit)
+"""
+import json
+import os
+import pty
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+UUSH = os.environ.get("UUSH_BIN", "/home/weird/AI_directory/uush/zig-out/bin/uush")
+REPO_DIR = "/home/weird/AI_directory/uush"
+
+passed = 0
+failed = 0
+failures = []
+
+
+def run_c(cmd, cwd=REPO_DIR, stdin_text=None):
+    if stdin_text is not None:
+        return subprocess.run(
+            [UUSH],
+            input=stdin_text,
+            text=True,
+            capture_output=True,
+            cwd=cwd,
+            timeout=15,
+            env={**os.environ, "NO_COLOR": "1"},
+        )
+    return subprocess.run(
+        [UUSH, "-c", cmd],
+        text=True,
+        capture_output=True,
+        cwd=cwd,
+        timeout=15,
+        env={**os.environ, "NO_COLOR": "1"},
+    )
+
+
+def check(name, cond, detail=""):
+    global passed, failed
+    if cond:
+        passed += 1
+        print(f"  [PASS] {name}")
+    else:
+        failed += 1
+        failures.append((name, detail))
+        print(f"  [FAIL] {name}\n         {detail}")
+
+
+def test_big_things():
+    print("\n=== 1. BIG THINGS (OS Introspection, Pipelines, JSON, Mixed Pipes) ===")
+
+    # 1.1 Reflection registry count >= 40 cmdlets
+    r = run_c("Get-Command | ConvertTo-Json")
+    cmds = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check("Get-Command reflects >= 40 cmdlets", r.returncode == 0 and len(cmds) >= 40, f"rc={r.returncode} count={len(cmds)} stderr={r.stderr}")
+
+    # 1.2 Get-SystemInfo live kernel/host introspection
+    r = run_c("Get-SystemInfo | ConvertTo-Json")
+    sysinfo = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "Get-SystemInfo reports live Hostname/Kernel/CPU/RAM",
+        r.returncode == 0 and len(sysinfo) == 1 and sysinfo[0]["CpuCores"] >= 1 and sysinfo[0]["MemTotalBytes"] > 0,
+        f"out={r.stdout[:200]} err={r.stderr}",
+    )
+
+    # 1.3 Get-NetAdapter
+    r = run_c("Get-NetAdapter | ConvertTo-Json")
+    nics = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "Get-NetAdapter enumerates lo + real interfaces",
+        r.returncode == 0 and any(n["Name"] == "lo" for n in nics),
+        f"out={r.stdout[:200]} err={r.stderr}",
+    )
+
+    # 1.4 Get-NetConnection
+    r = run_c("Get-NetConnection | ConvertTo-Json")
+    conns = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "Get-NetConnection parses /proc/net sockets",
+        r.returncode == 0 and isinstance(conns, list),
+        f"rc={r.returncode} err={r.stderr}",
+    )
+
+    # 1.5 Get-Disk
+    r = run_c("Get-Disk | ConvertTo-Json")
+    disks = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "Get-Disk enumerates /sys/block devices",
+        r.returncode == 0 and len(disks) >= 1,
+        f"out={r.stdout[:200]} err={r.stderr}",
+    )
+
+    # 1.6 Get-Mount (statfs)
+    r = run_c("Get-Mount | Sort-Object -Property TotalBytes -Descending | ConvertTo-Json")
+    mounts = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "Get-Mount statfs(2) reports root / with real TotalBytes",
+        r.returncode == 0 and any(m["MountPoint"] == "/" and m["TotalBytes"] > 0 for m in mounts),
+        f"out={r.stdout[:200]} err={r.stderr}",
+    )
+
+    # 1.7 Get-Service (OpenRC on Gentoo)
+    r = run_c("Get-Service | Group-Object -Property Status | ConvertTo-Json")
+    svc_groups = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "Get-Service | Group-Object -Property Status works on OpenRC/systemd",
+        r.returncode == 0 and len(svc_groups) >= 1 and sum(g["Count"] for g in svc_groups) > 0,
+        f"out={r.stdout[:200]} err={r.stderr}",
+    )
+
+    # 1.8 Heavy multi-stage process analytics pipeline
+    r = run_c(
+        "Get-Process | Where-Object { $_.MemoryBytes -gt 10MB } | Sort-Object -Property MemoryBytes -Descending | Select-Object -First 5 -Property Pid, Name, MemoryBytes | Measure-Object -Property MemoryBytes | ConvertTo-Json"
+    )
+    m = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "5-stage Get-Process | Where | Sort | Select | Measure pipeline",
+        r.returncode == 0 and len(m) == 1 and m[0].get("Count", 0) >= 1 and m[0].get("Sum", 0) > 10 * 1024 * 1024,
+        f"out={r.stdout} err={r.stderr}",
+    )
+
+    # 1.9 Recursive codebase grep across uush itself
+    r = run_c("Get-ChildItem -Path src -Recurse -Filter *.zig | Select-String -Pattern ArenaAllocator | Measure-Object | ConvertTo-Json")
+    m2 = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "Recursive Get-ChildItem | Select-String | Measure-Object across src/*.zig",
+        r.returncode == 0 and len(m2) == 1 and m2[0].get("Count", 0) >= 3,
+        f"out={r.stdout} err={r.stderr}",
+    )
+
+    # 1.10 External -> Cmdlet mixed pipeline: ip -j addr | ConvertFrom-Json
+    if shutil.which("ip"):
+        r = run_c("ip -j addr | ConvertFrom-Json | Select-Object ifname, operstate | ConvertTo-Json")
+        j = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check(
+            "Mixed external->cmdlet: ip -j addr | ConvertFrom-Json",
+            r.returncode == 0 and any(x.get("ifname") == "lo" for x in j),
+            f"out={r.stdout[:250]} err={r.stderr}",
+        )
+
+    # 1.11 Cmdlet -> External mixed pipeline: Get-Command | grep Get-Service
+    r = run_c("Get-Command | grep Get-Service")
+    check(
+        "Mixed cmdlet->external: Get-Command | grep Get-Service",
+        r.returncode == 0 and "Get-Service" in r.stdout,
+        f"rc={r.returncode} out={r.stdout} err={r.stderr}",
+    )
+
+    # 1.12 Cmdlet -> External -> Cmdlet 3-way mixed sandwich!
+    r = run_c("Get-Command | grep Get-Net | Select-String -Pattern Adapter | Measure-Object | ConvertTo-Json")
+    m3 = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "3-way sandwich: Get-Command | grep | Select-String | Measure-Object",
+        r.returncode == 0 and len(m3) == 1 and m3[0].get("Count", 0) == 1,
+        f"out={r.stdout} err={r.stderr}",
+    )
+
+    # 1.13 ForEach-Object arithmetic projection
+    r = run_c("Write-Output 10 20 30 | ForEach-Object { $_ * 2 } | Measure-Object | ConvertTo-Json")
+    m4 = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "ForEach-Object arithmetic + Measure-Object (Sum == 120)",
+        r.returncode == 0 and len(m4) == 1 and m4[0].get("Sum") == 120.0,
+        f"out={r.stdout} err={r.stderr}",
+    )
+
+    # 1.14 Get-Member on diverse reflected types
+    for cmd_name, expected_type in [
+        ("Get-NetAdapter", "Linux.NetAdapter"),
+        ("Get-Service", "Linux.Service"),
+        ("Get-Mount", "Linux.Mount"),
+        ("Get-SystemInfo", "Linux.SystemInfo"),
+    ]:
+        r = run_c(f"{cmd_name} | Get-Member | ConvertTo-Json")
+        mem = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check(
+            f"{cmd_name} | Get-Member reflects {expected_type}",
+            r.returncode == 0 and len(mem) >= 3 and mem[0]["TypeName"] == expected_type,
+            f"out={r.stdout[:200]} err={r.stderr}",
+        )
+
+
+def test_everyday_things():
+    print("\n=== 2. EVERYDAY THINGS (Files, Vars, Redirects, POSIX Fallback, Subshell) ===")
+
+    tmp = tempfile.mkdtemp(prefix="uush-gauntlet-")
+    try:
+        # 2.1 File lifecycle: New-Item, Set-Content, Add-Content, Get-Content -Head/-Tail, Copy, Move, Test-Path, Remove-Item
+        script = f"""
+New-Item -Path {tmp}/sub/dir -ItemType Directory -Force
+Set-Content -Path {tmp}/sub/dir/notes.txt -Value "alpha"
+Add-Content -Path {tmp}/sub/dir/notes.txt -Value "beta"
+Add-Content -Path {tmp}/sub/dir/notes.txt -Value "gamma"
+Get-Content -Path {tmp}/sub/dir/notes.txt -Tail 2 | ConvertTo-Json
+Copy-Item -Path {tmp}/sub/dir/notes.txt -Destination {tmp}/copy.txt
+Move-Item -Path {tmp}/copy.txt -Destination {tmp}/moved.txt
+Test-Path -Path {tmp}/moved.txt -PathType File
+Test-Path -Path {tmp}/copy.txt
+Remove-Item -Path {tmp}/sub -Recurse
+Test-Path -Path {tmp}/sub
+exit 0
+"""
+        r = run_c("", stdin_text=script)
+        check(
+            "Full file lifecycle (New/Set/Add/Get-Content -Tail/Copy/Move/Test-Path/Remove -Recurse)",
+            r.returncode == 0 and '"beta"' in r.stdout and '"gamma"' in r.stdout and "True" in r.stdout and "False" in r.stdout,
+            f"rc={r.returncode} out={r.stdout} err={r.stderr}",
+        )
+
+        # 2.2 Session variables across statements + arena reset survival + property projection + Tee-Object
+        script_vars = """
+$procs = Get-Process | Sort-Object -Property MemoryBytes -Descending | Select-Object -First 3
+$n = $procs | Measure-Object
+$procs | Select-Object -Property Name | ConvertTo-Json
+$n | ConvertTo-Json
+Get-Variable -Name procs | ConvertTo-Json
+Write-Output 1 2 3 | Tee-Object -Variable nums | Measure-Object | ConvertTo-Json
+$nums | Measure-Object | ConvertTo-Json
+"""
+        r = run_c("", stdin_text=script_vars)
+        check(
+            "Persistent session variables across commands ($procs, $n, Tee-Object -Variable)",
+            r.returncode == 0 and '"Count":3' in r.stdout and '"procs"' in r.stdout,
+            f"rc={r.returncode} out={r.stdout} err={r.stderr}",
+        )
+
+        # 2.3 Output redirection `>` and `>>`
+        redir_file = os.path.join(tmp, "redir.txt")
+        r = run_c(f'Write-Output "line-one" > {redir_file}; Write-Output "line-two" >> {redir_file}')
+        content = open(redir_file).read() if os.path.exists(redir_file) else ""
+        check(
+            "Redirection `>` and `>>` on cmdlets with `;` chaining",
+            r.returncode == 0 and "line-one" in content and "line-two" in content,
+            f"rc={r.returncode} content={content!r} err={r.stderr}",
+        )
+
+        # 2.4 Everyday POSIX fallback via short aliases with GNU flags
+        r1 = run_c("ls -la /tmp")
+        r2 = run_c("uname -sr")
+        r3 = run_c("git status --short")
+        check(
+            "POSIX fallback: `ls -la`, `uname -sr`, `git status --short`",
+            r1.returncode == 0 and "total" in r1.stdout and r2.returncode == 0 and "Linux" in r2.stdout and r3.returncode == 0,
+            f"r1={r1.returncode} r2={r2.stdout!r} r3={r3.returncode}/{r3.stderr}",
+        )
+
+        # 2.5 Subshell exit code propagation & $? / $LASTEXITCODE
+        r_exit = run_c("", stdin_text="exit 42\n")
+        check("Subshell `exit 42` returns exit code 42", r_exit.returncode == 42, f"rc={r_exit.returncode}")
+
+        r_status = run_c("", stdin_text="false\n$LASTEXITCODE\n$?\ntrue\n$?\n")
+        check(
+            "`$LASTEXITCODE` and `$?` track command status",
+            "1" in r_status.stdout and "False" in r_status.stdout and "True" in r_status.stdout,
+            f"out={r_status.stdout}",
+        )
+
+        # 2.6 cd ~ and pwd
+        r_cd = run_c("", stdin_text=f"cd {tmp}\npwd | ConvertTo-Json\ncd ~\npwd | ConvertTo-Json\n")
+        home = os.environ.get("HOME", "")
+        check(
+            "`cd <dir>`, `cd ~`, and `pwd` work in session",
+            r_cd.returncode == 0 and tmp in r_cd.stdout and home in r_cd.stdout,
+            f"out={r_cd.stdout}",
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_edge_cases():
+    print("\n=== 3. EDGE CASES & SAFETY GUARDS ===")
+
+    # 3.1 Stop-Process PID <= 1 MUST refuse
+    r = run_c("Stop-Process -Id 1 | ConvertTo-Json")
+    sp = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "Safety guard: Stop-Process -Id 1 refuses",
+        r.returncode == 0 and len(sp) == 1 and sp[0]["Status"] == "Refused",
+        f"out={r.stdout} err={r.stderr}",
+    )
+
+    # 3.2 Stop-Process -WhatIf dry run
+    r = run_c("Get-Process | Select-Object -First 1 | Stop-Process -WhatIf | ConvertTo-Json")
+    sp2 = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "Stop-Process -WhatIf dry-runs piped process without killing",
+        r.returncode == 0 and len(sp2) == 1 and sp2[0]["Status"] in ("WhatIf", "Refused"),
+        f"out={r.stdout} err={r.stderr}",
+    )
+
+    # 3.3 Remove-Item safety guards (/, ., ..)
+    for bad_path in ["/", ".", ".."]:
+        r = run_c(f"Remove-Item -Path {bad_path} -Recurse")
+        check(
+            f"Safety guard: Remove-Item -Path {bad_path} refuses (non-zero)",
+            r.returncode != 0 and "UnsafePath" in r.stderr,
+            f"rc={r.returncode} stderr={r.stderr}",
+        )
+
+    # 3.4 Malformed JSON to ConvertFrom-Json doesn't crash shell; next command still runs
+    r = run_c("", stdin_text="ConvertFrom-Json '{bad json'\nWrite-Output 'still-alive'\n")
+    check(
+        "Malformed JSON errors cleanly and shell stays alive",
+        "still-alive" in r.stdout and "failed" in r.stderr,
+        f"out={r.stdout!r} err={r.stderr!r}",
+    )
+
+    # 3.5 Empty pipelines through every transform cmdlet
+    r = run_c(
+        "Get-Process -Name definitely_no_such_proc_99999 | Where-Object { $_.Pid -gt 0 } | Sort-Object -Property Pid | Select-Object -First 5 -Unique | Measure-Object | ConvertTo-Json"
+    )
+    m = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check(
+        "Empty pipeline through Where/Sort/Select -Unique/Measure returns Count=0 cleanly",
+        r.returncode == 0 and len(m) == 1 and m[0].get("Count") == 0,
+        f"out={r.stdout} err={r.stderr}",
+    )
+
+    # 3.6 Quotes & special chars: single quotes don't expand $var, double quotes do, `;` & `|` inside quotes preserved
+    r = run_c("", stdin_text='$who = "UU-Matter"\nWrite-Output \'$who ; | >\'\nWrite-Output "hi $who"\n')
+    check(
+        "Single quotes block $var expansion & preserve ; | >, double quotes expand $var",
+        r.returncode == 0 and "$who ; | >" in r.stdout and "hi UU-Matter" in r.stdout,
+        f"out={r.stdout!r} err={r.stderr!r}",
+    )
+
+    # 3.7 Comments & blank lines & `-ceq` case-sensitive operator
+    r = run_c("", stdin_text="\n# comment line\nWrite-Output Alpha alpha | Where-Object { $_ -ceq 'Alpha' } | ConvertTo-Json\n")
+    check(
+        "Comments/blanks skipped & `-ceq` case-sensitive filter works",
+        r.returncode == 0 and r.stdout.strip() == '["Alpha"]',
+        f"out={r.stdout!r} err={r.stderr!r}",
+    )
+
+    # 3.8 Select-Object -Unique deduplication
+    r = run_c("Write-Output a b a c b | Select-Object -Unique | ConvertTo-Json")
+    check(
+        "Select-Object -Unique deduplicates stream",
+        r.returncode == 0 and json.loads(r.stdout) == ["a", "b", "c"],
+        f"out={r.stdout!r} err={r.stderr!r}",
+    )
+
+    # 3.9 Typed literal assignments ($lim = 10MB, $n = 42, $ok = $true) used inside Where-Object
+    r = run_c("", stdin_text="$lim = 10MB\n$n = 42\n$ok = $true\nGet-Process | Where-Object { $_.MemoryBytes -gt $lim } | Select-Object -First 2 | Measure-Object | ConvertTo-Json\n$n\n$ok\n")
+    check(
+        "Typed literal vars ($lim = 10MB, $n = 42, $ok = $true) + var in Where-Object",
+        r.returncode == 0 and '"Count":2' in r.stdout and "42" in r.stdout and "True" in r.stdout,
+        f"out={r.stdout!r} err={r.stderr!r}",
+    )
+
+    # 3.10 Explicit POSIX bypass `!uname -s`
+    r = run_c("!uname -s")
+    check(
+        "Explicit POSIX bypass `!uname -s` runs external binary directly",
+        r.returncode == 0 and r.stdout.strip() == "Linux",
+        f"rc={r.returncode} out={r.stdout!r}",
+    )
+
+
+def read_pty(fd, timeout=0.6):
+    buf = b""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if not r:
+            if buf:
+                break
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+        except OSError:
+            break
+    return buf.decode("utf-8", errors="replace")
+
+
+def test_pty_interactive():
+    print("\n=== 4. LIVE PTY INTERACTIVE TESTS (Raw Mode, Prompt Protection, Tab Completion) ===")
+    master_fd, slave_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [UUSH],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        cwd=REPO_DIR,
+        env={**os.environ, "HOME": tempfile.gettempdir()},
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    try:
+        banner = read_pty(master_fd, timeout=1.0)
+        check(
+            "Interactive PTY displays GitHub banner & uush prompt",
+            "https://github.com/dathveda2-dev/uush" in banner and "uush" in banner,
+            f"banner={banner!r}",
+        )
+
+        # 4.1 Type text + 50 Backspaces -> MUST NEVER eat into prompt!
+        os.write(master_fd, b"abc" + b"\x7f" * 50 + b"Write-Output ok_bs\r")
+        out = read_pty(master_fd, timeout=1.0)
+        check(
+            "50x Backspace cannot corrupt prompt & subsequent command runs cleanly",
+            "ok_bs" in out,
+            f"out={out!r}",
+        )
+
+        # 4.2 Tab completion on cmdlet name: Get-Sys<Tab> -> Get-SystemInfo
+        os.write(master_fd, b"Get-Sys\t")
+        out = read_pty(master_fd, timeout=0.8)
+        check(
+            "Tab completes cmdlet `Get-Sys<Tab>` -> `Get-SystemInfo`",
+            "Get-SystemInfo" in out,
+            f"out={out!r}",
+        )
+
+        # 4.3 Ctrl+C cancels line without killing uush!
+        os.write(master_fd, b"\x03")
+        out = read_pty(master_fd, timeout=0.6)
+        check(
+            "Ctrl+C cancels current line and stays inside uush",
+            proc.poll() is None and "^C" in out,
+            f"poll={proc.poll()} out={out!r}",
+        )
+
+        # 4.4 Tab completion on -Param: Get-Service -St<Tab> -> -Status
+        os.write(master_fd, b"Get-Service -St\t")
+        out = read_pty(master_fd, timeout=0.8)
+        check(
+            "Tab completes `-Param`: `Get-Service -St<Tab>` -> `-Status`",
+            "-Status" in out,
+            f"out={out!r}",
+        )
+        os.write(master_fd, b"\x03")
+        _ = read_pty(master_fd, timeout=0.4)
+
+        # 4.5 Tab completion on `$_.` property from upstream cmdlet!
+        os.write(master_fd, b"Get-Process | Where-Object { $_.Mem\t")
+        out = read_pty(master_fd, timeout=0.8)
+        check(
+            "Tab completes `$_.` property from upstream TypeInfo (`$_.MemoryBytes`)",
+            "MemoryBytes" in out,
+            f"out={out!r}",
+        )
+        os.write(master_fd, b"\x03")
+        _ = read_pty(master_fd, timeout=0.4)
+
+        # 4.6 Ctrl+D on empty line exits cleanly with rc=0
+        os.write(master_fd, b"\x04")
+        proc.wait(timeout=3)
+        check("Ctrl+D on empty line exits subshell cleanly (rc=0)", proc.returncode == 0, f"rc={proc.returncode}")
+    finally:
+        os.close(master_fd)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+if __name__ == "__main__":
+    test_big_things()
+    test_everyday_things()
+    test_edge_cases()
+    test_pty_interactive()
+
+    print(f"\n=========================================")
+    print(f"GAUNTLET SUMMARY: {passed} passed, {failed} failed")
+    print(f"=========================================")
+    if failed:
+        for name, detail in failures:
+            print(f"FAIL: {name}\n  {detail}")
+        sys.exit(1)
