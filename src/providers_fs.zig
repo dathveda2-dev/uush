@@ -468,7 +468,7 @@ fn ensureParentDir(io: Io, path: []const u8) !void {
 
 fn isVirtualFsPath(path: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, path, "/");
-    const roots = [_][]const u8{ "/proc", "/sys", "/dev" };
+    const roots = [_][]const u8{ "/proc", "/sys", "/dev", "/run" };
     for (roots) |root| {
         if (std.mem.eql(u8, trimmed, root)) return true;
         if (std.mem.startsWith(u8, trimmed, root) and trimmed.len > root.len and trimmed[root.len] == '/') return true;
@@ -638,125 +638,222 @@ fn fileItemLessThan(by_path: bool, a: Value, b: Value) bool {
     return std.mem.order(u8, ka, kb) == .lt;
 }
 
-fn cmdGetChildItem(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]const Value {
-    const switches = [_][]const u8{ "Recurse", "r", "Force", "File", "Directory", "TotalSize" };
-    const path = getParamValue(args, "Path", 'p') orelse getPositional(args, 0, &switches) orelse ".";
-    const filter = getParamValue(args, "Filter", 'f');
-    const recurse = hasSwitch(args, "Recurse", 'r');
-    const force = hasSwitch(args, "Force", null);
-    const files_only = hasSwitch(args, "File", null);
-    const dirs_only = hasSwitch(args, "Directory", null);
-    const total_size = hasSwitch(args, "TotalSize", null);
-    const entry_limit: ?usize = if (total_size) null else default_dir_size_entry_limit;
+/// Streaming callback invoked for each discovered `Linux.FileItem`.
+/// The `val` passed to `emit_fn` lives in a scratch arena valid only for the
+/// duration of the callback; callers that retain items must clone them.
+/// Return `false` to stop traversal immediately and unwind all open directory handles.
+pub const EmitFn = *const fn (ctx: *anyopaque, val: types.Value) anyerror!bool;
 
-    const show_hidden = force or (if (filter) |f| isHiddenName(f) else false);
-
-    var visited = std.AutoHashMap(Io.File.INode, void).init(allocator);
-    defer visited.deinit();
-
-    var out: std.ArrayList(Value) = .empty;
-    try walkDir(
-        allocator,
-        io,
-        path,
-        filter,
-        recurse,
-        show_hidden,
-        files_only,
-        dirs_only,
-        entry_limit,
-        0,
-        &visited,
-        &out,
-    );
-    std.mem.sort(Value, out.items, recurse, fileItemLessThan);
-    return out.toOwnedSlice(allocator);
+/// Returns true when Get-ChildItem arguments request recursive traversal (`-Recurse` / `-r`).
+pub fn isRecurseArgs(args: []const parser.Arg) bool {
+    return hasSwitch(args, "Recurse", 'r');
 }
 
-fn walkDir(
-    allocator: std.mem.Allocator,
-    io: Io,
-    dir_path: []const u8,
+const GetChildItemOpts = struct {
+    path: []const u8,
     filter: ?[]const u8,
     recurse: bool,
     show_hidden: bool,
     files_only: bool,
     dirs_only: bool,
+    total_size: bool,
     entry_limit: ?usize,
+};
+
+fn parseGetChildItemOpts(args: []const Arg) GetChildItemOpts {
+    const switches = [_][]const u8{ "Recurse", "r", "Force", "File", "Directory", "TotalSize" };
+    const filter = getParamValue(args, "Filter", 'f');
+    const force = hasSwitch(args, "Force", null);
+    const total_size = hasSwitch(args, "TotalSize", null);
+    return .{
+        .path = getParamValue(args, "Path", 'p') orelse getPositional(args, 0, &switches) orelse ".",
+        .filter = filter,
+        .recurse = hasSwitch(args, "Recurse", 'r'),
+        .show_hidden = force or (if (filter) |f| isHiddenName(f) else false),
+        .files_only = hasSwitch(args, "File", null),
+        .dirs_only = hasSwitch(args, "Directory", null),
+        .total_size = total_size,
+        .entry_limit = if (total_size) null else default_dir_size_entry_limit,
+    };
+}
+
+fn cloneFileItem(allocator: std.mem.Allocator, val: Value) !Value {
+    const obj = val.object;
+    const fields = try allocator.alloc(Field, obj.fields.len);
+    errdefer allocator.free(fields);
+    for (obj.fields, 0..) |f, i| {
+        fields[i] = .{
+            .name = f.name,
+            .value = switch (f.value) {
+                .string => |s| .{ .string = try allocator.dupe(u8, s) },
+                else => f.value,
+            },
+        };
+    }
+    return .{ .object = .{ .type_info = obj.type_info, .fields = fields } };
+}
+
+/// Streams matching `Linux.FileItem` objects from `Get-ChildItem` immediately as
+/// entries are discovered instead of buffering the entire directory tree in RAM.
+/// Stops immediately and closes all open directories if `emit_fn` returns `false`.
+pub fn streamGetChildItem(
+    allocator: std.mem.Allocator,
+    io: Io,
+    args: []const parser.Arg,
+    emit_ctx: *anyopaque,
+    emit_fn: EmitFn,
+) !void {
+    const opts = parseGetChildItemOpts(args);
+    var visited = std.AutoHashMap(Io.File.INode, void).init(allocator);
+    defer visited.deinit();
+    var item_arena = std.heap.ArenaAllocator.init(allocator);
+    defer item_arena.deinit();
+
+    _ = try walkDirStream(
+        allocator,
+        io,
+        opts.path,
+        opts,
+        0,
+        &visited,
+        &item_arena,
+        emit_ctx,
+        emit_fn,
+    );
+}
+
+fn cmdGetChildItem(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]const Value {
+    const opts = parseGetChildItemOpts(args);
+
+    const CollectCtx = struct {
+        allocator: std.mem.Allocator,
+        out: std.ArrayList(Value) = .empty,
+
+        fn emit(raw_ctx: *anyopaque, val: Value) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            const cloned = try cloneFileItem(self.allocator, val);
+            try self.out.append(self.allocator, cloned);
+            return true;
+        }
+    };
+
+    var ctx = CollectCtx{ .allocator = allocator };
+    try streamGetChildItem(allocator, io, args, &ctx, CollectCtx.emit);
+    std.mem.sort(Value, ctx.out.items, opts.recurse, fileItemLessThan);
+    return ctx.out.toOwnedSlice(allocator);
+}
+
+fn walkDirStream(
+    allocator: std.mem.Allocator,
+    io: Io,
+    dir_path: []const u8,
+    opts: GetChildItemOpts,
     depth: usize,
     visited: *std.AutoHashMap(Io.File.INode, void),
-    out: *std.ArrayList(Value),
-) anyerror!void {
-    if (depth > max_recurse_depth) return;
+    item_arena: *std.heap.ArenaAllocator,
+    emit_ctx: *anyopaque,
+    emit_fn: EmitFn,
+) anyerror!bool {
+    if (depth > max_recurse_depth) return true;
+    // Skip descending into Linux virtual/pseudo-filesystems during recursion,
+    // while still honoring an explicit top-level `Get-ChildItem -Recurse /proc`.
+    if (opts.recurse and depth > 0 and isVirtualFsPath(dir_path)) return true;
 
-    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{
         .iterate = true,
         .follow_symlinks = depth == 0,
-    });
+    }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.SymLinkLoop, error.FileNotFound, error.NotDir => {
+            if (depth == 0) return err;
+            return true;
+        },
+        else => return err,
+    };
     defer dir.close(io);
 
-    if (recurse) {
+    if (opts.recurse) {
         if (dir.stat(io)) |st| {
             const gop = try visited.getOrPut(st.inode);
-            if (gop.found_existing) return;
+            if (gop.found_existing) return true;
         } else |_| {}
     }
 
+    // Avoid O(depth * N) subtree re-walks during recursive listing unless -TotalSize is explicit.
+    const compute_dir_sizes = !opts.recurse or opts.total_size;
+
     var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (!show_hidden and isHiddenName(entry.name)) continue;
+    while (true) {
+        const entry = (it.next(io) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => {
+                if (depth == 0) return err;
+                break;
+            },
+            else => return err,
+        }) orelse break;
 
-        const name_copy = try allocator.dupe(u8, entry.name);
-        const full_path = try joinPath(allocator, dir_path, name_copy);
+        if (!opts.show_hidden and isHiddenName(entry.name)) continue;
 
-        const matches_filter = if (filter) |pat| types.wildMatch(pat, name_copy) else true;
+        const full_path = try joinPath(allocator, dir_path, entry.name);
+        defer allocator.free(full_path);
+
+        const matches_filter = if (opts.filter) |pat| types.wildMatch(pat, entry.name) else true;
         const kind_ok = blk: {
-            if (!files_only and !dirs_only) break :blk true;
-            if (files_only and entry.kind == .file) break :blk true;
-            if (dirs_only and entry.kind == .directory) break :blk true;
+            if (!opts.files_only and !opts.dirs_only) break :blk true;
+            if (opts.files_only and entry.kind == .file) break :blk true;
+            if (opts.dirs_only and entry.kind == .directory) break :blk true;
             break :blk false;
         };
 
         if (matches_filter and kind_ok) {
-            var size_bytes: u64 = 0;
-            if (entry.kind == .directory) {
-                if (computeDirSize(allocator, io, full_path, entry_limit)) |dir_size| {
-                    size_bytes = dir_size;
+            const keep_going = blk: {
+                defer _ = item_arena.reset(.retain_capacity);
+                const ia = item_arena.allocator();
+                const name_copy = try ia.dupe(u8, entry.name);
+                const path_copy = try ia.dupe(u8, full_path);
+
+                var size_bytes: u64 = 0;
+                if (entry.kind == .directory) {
+                    if (compute_dir_sizes) {
+                        if (computeDirSize(allocator, io, full_path, opts.entry_limit)) |dir_size| {
+                            size_bytes = dir_size;
+                        } else if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
+                            size_bytes = st.size;
+                        } else |_| {}
+                    } else if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
+                        size_bytes = st.size;
+                    } else |_| {}
                 } else if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
-                    size_bytes = st.size;
+                    if (st.kind == .directory and compute_dir_sizes) {
+                        size_bytes = computeDirSize(allocator, io, full_path, opts.entry_limit) orelse st.size;
+                    } else {
+                        size_bytes = st.size;
+                    }
                 } else |_| {}
-            } else if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
-                if (st.kind == .directory) {
-                    size_bytes = computeDirSize(allocator, io, full_path, entry_limit) orelse st.size;
-                } else {
-                    size_bytes = st.size;
-                }
-            } else |_| {}
-            const item = try makeFileItem(allocator, @tagName(entry.kind), name_copy, size_bytes, full_path, null);
-            try out.append(allocator, item);
+
+                const item = try makeFileItem(ia, @tagName(entry.kind), name_copy, size_bytes, path_copy, null);
+                break :blk try emit_fn(emit_ctx, item);
+            };
+            if (!keep_going) return false;
         }
 
         // Only recurse into real directories (never symlinks) to avoid symlink loops.
-        if (recurse and entry.kind == .directory and depth < max_recurse_depth) {
-            walkDir(
+        if (opts.recurse and entry.kind == .directory and depth < max_recurse_depth) {
+            if (isVirtualFsPath(full_path)) continue;
+            const keep_going = try walkDirStream(
                 allocator,
                 io,
                 full_path,
-                filter,
-                recurse,
-                show_hidden,
-                files_only,
-                dirs_only,
-                entry_limit,
+                opts,
                 depth + 1,
                 visited,
-                out,
-            ) catch |err| switch (err) {
-                error.AccessDenied, error.PermissionDenied, error.SymLinkLoop, error.FileNotFound => {},
-                else => return err,
-            };
+                item_arena,
+                emit_ctx,
+                emit_fn,
+            );
+            if (!keep_going) return false;
         }
     }
+    return true;
 }
 
 fn cmdGetItem(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]const Value {
@@ -1648,6 +1745,7 @@ test "Get-ChildItem and Get-Item compute recursive directory sizes safely" {
     try std.testing.expect(computeDirSize(a, io, "/proc", null) == null);
     try std.testing.expect(computeDirSize(a, io, "/sys", null) == null);
     try std.testing.expect(computeDirSize(a, io, "/dev", null) == null);
+    try std.testing.expect(computeDirSize(a, io, "/run", null) == null);
 }
 
 test "Get-ChildItem default_props is Kind, SizeBytes, Name and sorts dirs before files case-insensitively" {
@@ -1721,4 +1819,70 @@ test "Get-ChildItem default_props is Kind, SizeBytes, Name and sorts dirs before
         const expected_path = try joinPath(a, root, expected.rel_path);
         try std.testing.expectEqualStrings(expected_path, obj.getField("Path").?.string);
     }
+}
+
+test "streamGetChildItem stops immediately when emit_fn returns false and handles / quickly" {
+    const io = std.testing.io;
+
+    // Verify isRecurseArgs detects -Recurse and -r
+    try std.testing.expect(isRecurseArgs(&.{.{ .kind = .param, .text = "Recurse" }}));
+    try std.testing.expect(isRecurseArgs(&.{.{ .kind = .param, .text = "r" }}));
+    try std.testing.expect(!isRecurseArgs(&.{.{ .kind = .param, .text = "Force" }}));
+
+    // Create 25 files across nested directories and stop after exactly 5 emitted items
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var d: usize = 0;
+    while (d < 5) : (d += 1) {
+        var dir_buf: [32]u8 = undefined;
+        const dir_name = try std.fmt.bufPrint(&dir_buf, "d{d}", .{d});
+        try tmp.dir.createDirPath(io, dir_name);
+        var f: usize = 0;
+        while (f < 5) : (f += 1) {
+            var file_buf: [64]u8 = undefined;
+            const file_name = try std.fmt.bufPrint(&file_buf, "{s}/f{d}.txt", .{ dir_name, f });
+            try tmp.dir.writeFile(io, .{ .sub_path = file_name, .data = "hello" });
+        }
+    }
+
+    const LimitCtx = struct {
+        count: usize = 0,
+        limit: usize,
+        saw_full_path: bool = false,
+
+        fn emit(raw_ctx: *anyopaque, val: Value) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            try std.testing.expect(val == .object);
+            if (val.object.getField("Path")) |p| {
+                if (p == .string and p.string.len > 0) self.saw_full_path = true;
+            }
+            self.count += 1;
+            return self.count < self.limit;
+        }
+    };
+
+    // Use testing.allocator directly (no outer arena) to confirm streamGetChildItem frees everything cleanly
+    var nested_ctx = LimitCtx{ .limit = 5 };
+    try streamGetChildItem(std.testing.allocator, io, &.{
+        .{ .kind = .param, .text = "Path" },
+        .{ .kind = .word, .text = root },
+        .{ .kind = .param, .text = "Recurse" },
+        .{ .kind = .param, .text = "File" },
+    }, &nested_ctx, LimitCtx.emit);
+    try std.testing.expectEqual(@as(usize, 5), nested_ctx.count);
+    try std.testing.expect(nested_ctx.saw_full_path);
+
+    // Streaming `/` with `-Recurse -Force` stopping after 20 items completes cleanly without hanging
+    var root_ctx = LimitCtx{ .limit = 20 };
+    try streamGetChildItem(std.testing.allocator, io, &.{
+        .{ .kind = .param, .text = "Recurse" },
+        .{ .kind = .param, .text = "Force" },
+        .{ .kind = .word, .text = "/" },
+    }, &root_ctx, LimitCtx.emit);
+    try std.testing.expectEqual(@as(usize, 20), root_ctx.count);
+    try std.testing.expect(root_ctx.saw_full_path);
 }

@@ -3,7 +3,6 @@ const Io = std.Io;
 const linux = std.os.linux;
 const types = @import("types.zig");
 const parser = @import("parser.zig");
-const providers_sys = @import("providers_sys.zig");
 
 const Value = types.Value;
 const Field = types.Field;
@@ -13,34 +12,9 @@ const Arg = parser.Arg;
 
 // --- Reflected Type Descriptors ---
 
-pub const cim_class_type: TypeInfo = .{
-    .id = .cim_class,
-    .name = "Cim.Class",
-    .summary = "Supported CIM/WMI class descriptor mapped to live Linux kernel interfaces.",
-    .default_props = &.{ "ClassName", "Namespace", "Source", "Summary" },
-    .properties = &.{
-        .{ .name = "ClassName", .type_name = "String", .doc = "CIM/WMI class name (e.g. Win32_OperatingSystem)" },
-        .{ .name = "Namespace", .type_name = "String", .doc = "Logical CIM namespace (root/cimv2 or root/linux)" },
-        .{ .name = "Source", .type_name = "String", .doc = "Backing Linux /proc, /sys, or provider source" },
-        .{ .name = "Summary", .type_name = "String", .doc = "Brief description of the class" },
-    },
-};
-
-pub const cim_instance_type: TypeInfo = .{
-    .id = .cim_instance,
-    .name = "Cim.Instance",
-    .summary = "Live CIM/WMI instance materialized from Linux /proc, /sys, /etc, or providers_sys.",
-    .default_props = &.{},
-    .properties = &.{
-        .{ .name = "ClassName", .type_name = "String", .doc = "CIM/WMI class name for this instance" },
-        .{ .name = "Name", .type_name = "String", .doc = "Instance name or identifier (class-dependent)" },
-        .{ .name = "Caption", .type_name = "String", .doc = "Human-readable caption (class-dependent)" },
-    },
-};
-
 pub const computer_info_type: TypeInfo = .{
     .id = .computer_info,
-    .name = "Linux.ComputerInfo",
+    .name = "Linux.HardwareInfo",
     .summary = "Consolidated hardware, DMI firmware, OS, CPU, memory, and uptime snapshot.",
     .default_props = &.{ "Hostname", "OsName", "Kernel", "Arch", "Manufacturer", "Model", "BiosVendor", "BiosVersion", "LogicalCores", "TotalMemoryBytes" },
     .properties = &.{
@@ -68,7 +42,7 @@ pub const perf_counter_type: TypeInfo = .{
     .summary = "Live performance counter sample read from /proc/loadavg, /proc/meminfo, and /proc/stat.",
     .default_props = &.{ "Counter", "Value", "Unit" },
     .properties = &.{
-        .{ .name = "Counter", .type_name = "String", .doc = "Windows-style counter path (e.g. \\Processor(_Total)\\Load 1m)" },
+        .{ .name = "Counter", .type_name = "String", .doc = "Linux counter path (e.g. cpu/load_1m, mem/available_mib)" },
         .{ .name = "Value", .type_name = "Float64", .doc = "Numeric counter value" },
         .{ .name = "Unit", .type_name = "String", .doc = "Measurement unit" },
     },
@@ -176,9 +150,7 @@ pub const display_info_type: TypeInfo = .{
     },
 };
 
-pub const cim_type_infos = [_]*const types.TypeInfo{
-    &cim_class_type,
-    &cim_instance_type,
+pub const hw_type_infos = [_]*const types.TypeInfo{
     &computer_info_type,
     &perf_counter_type,
     &culture_info_type,
@@ -192,40 +164,16 @@ pub const cim_type_infos = [_]*const types.TypeInfo{
 
 // --- Cmdlet Metadata ---
 
-pub const cim_cmdlets = [_]CmdletInfo{
+pub const hw_cmdlets = [_]CmdletInfo{
     .{
         .verb = .Get,
-        .noun = "CimInstance",
-        .full_name = "Get-CimInstance",
-        .aliases = &.{ "gcim", "gwmi", "Get-WmiObject" },
-        .summary = "Queries live Linux hardware/OS data through PowerShell CIM/WMI class names.",
-        .params = &.{
-            .{ .name = "ClassName", .short = 'c', .type_name = "String", .positional = 0, .doc = "CIM/WMI class name (omit to list supported classes)" },
-        },
-        .output_type = .cim_instance,
-        .example = "Get-CimInstance Win32_OperatingSystem | Format-List",
-    },
-    .{
-        .verb = .Get,
-        .noun = "CimClass",
-        .full_name = "Get-CimClass",
-        .aliases = &.{"gcls"},
-        .summary = "Lists all supported CIM/WMI classes and their backing Linux data sources.",
-        .params = &.{
-            .{ .name = "ClassName", .short = 'c', .type_name = "String", .positional = 0, .doc = "Wildcard filter on CIM class name" },
-        },
-        .output_type = .cim_class,
-        .example = "Get-CimClass Win32_*",
-    },
-    .{
-        .verb = .Get,
-        .noun = "ComputerInfo",
-        .full_name = "Get-ComputerInfo",
-        .aliases = &.{"compinfo"},
+        .noun = "HardwareInfo",
+        .full_name = "Get-HardwareInfo",
+        .aliases = &.{ "hwinfo", "compinfo" },
         .summary = "Collects DMI firmware, OS, kernel, CPU, memory, and uptime info.",
         .params = &.{},
         .output_type = .computer_info,
-        .example = "Get-ComputerInfo | Format-List",
+        .example = "Get-HardwareInfo | Format-List",
     },
     .{
         .verb = .Get,
@@ -237,7 +185,7 @@ pub const cim_cmdlets = [_]CmdletInfo{
             .{ .name = "Counter", .short = 'c', .type_name = "String", .positional = 0, .doc = "Wildcard filter on counter path" },
         },
         .output_type = .perf_counter,
-        .example = "Get-Counter *Memory*",
+        .example = "Get-Counter mem/*",
     },
     .{
         .verb = .Get,
@@ -325,35 +273,9 @@ pub const cim_cmdlets = [_]CmdletInfo{
     },
 };
 
-// --- Supported CIM Classes ---
-
-const CimClassSpec = struct {
-    class_name: []const u8,
-    namespace: []const u8,
-    source: []const u8,
-    summary: []const u8,
-};
-
-const cim_class_specs = [_]CimClassSpec{
-    .{ .class_name = "Win32_OperatingSystem", .namespace = "root/cimv2", .source = "/etc/os-release, uname, /proc/meminfo", .summary = "Operating system identity, version, hostname, arch, and memory totals." },
-    .{ .class_name = "Win32_ComputerSystem", .namespace = "root/cimv2", .source = "/sys/class/dmi/id, /proc/meminfo, /proc/cpuinfo", .summary = "System manufacturer, model, hostname, RAM, and logical processors." },
-    .{ .class_name = "Win32_Processor", .namespace = "root/cimv2", .source = "/proc/cpuinfo", .summary = "Processor model, vendor, logical cores, clock speed, and cache size." },
-    .{ .class_name = "Win32_PhysicalMemory", .namespace = "root/cimv2", .source = "/proc/meminfo", .summary = "Physical RAM and swap memory totals and usage." },
-    .{ .class_name = "Win32_BIOS", .namespace = "root/cimv2", .source = "/sys/class/dmi/id/bios_*", .summary = "Firmware/BIOS vendor, version, and release date." },
-    .{ .class_name = "Win32_BaseBoard", .namespace = "root/cimv2", .source = "/sys/class/dmi/id/board_*", .summary = "Motherboard manufacturer, product name, and version." },
-    .{ .class_name = "Win32_VideoController", .namespace = "root/cimv2", .source = "/sys/class/drm/card*", .summary = "GPU card, kernel driver, PCI IDs, and VRAM capacity." },
-    .{ .class_name = "Win32_LogicalDisk", .namespace = "root/cimv2", .source = "providers_sys:Get-Mount", .summary = "Mounted filesystems and statfs(2) space usage." },
-    .{ .class_name = "Win32_DiskDrive", .namespace = "root/cimv2", .source = "providers_sys:Get-Disk", .summary = "Block devices and storage geometry." },
-    .{ .class_name = "Win32_NetworkAdapter", .namespace = "root/cimv2", .source = "providers_sys:Get-NetAdapter", .summary = "Network interfaces, operstate, MAC, and traffic counters." },
-    .{ .class_name = "Win32_Service", .namespace = "root/cimv2", .source = "providers_sys:Get-Service", .summary = "System services from OpenRC or systemd." },
-    .{ .class_name = "Win32_Battery", .namespace = "root/cimv2", .source = "/sys/class/power_supply/BAT*", .summary = "Battery status, capacity percentage, manufacturer, and model." },
-    .{ .class_name = "Win32_UserAccount", .namespace = "root/cimv2", .source = "/etc/passwd", .summary = "Local user accounts parsed from /etc/passwd." },
-    .{ .class_name = "Linux_KernelModule", .namespace = "root/linux", .source = "/proc/modules", .summary = "Loaded Linux kernel modules and reference counts." },
-};
-
 // --- Public Entry Point ---
 
-/// Dispatches CIM/WMI and Linux hardware/kernel introspection cmdlets.
+/// Dispatches Linux hardware and kernel introspection cmdlets.
 /// Returns `null` if `full_name` is not handled here.
 pub fn execute(
     allocator: std.mem.Allocator,
@@ -364,14 +286,8 @@ pub fn execute(
     input: []const Value,
 ) !?[]const Value {
     _ = input;
-    if (matchesCmdlet(full_name, "Get-CimInstance", &.{ "gcim", "gwmi", "Get-WmiObject" })) {
-        return try cmdGetCimInstance(allocator, io, args);
-    }
-    if (matchesCmdlet(full_name, "Get-CimClass", &.{"gcls"})) {
-        return try cmdGetCimClass(allocator, args);
-    }
-    if (matchesCmdlet(full_name, "Get-ComputerInfo", &.{"compinfo"})) {
-        return try cmdGetComputerInfo(allocator, io);
+    if (matchesCmdlet(full_name, "Get-HardwareInfo", &.{ "hwinfo", "compinfo" })) {
+        return try cmdGetHardwareInfo(allocator, io);
     }
     if (matchesCmdlet(full_name, "Get-Counter", &.{"gcnt"})) {
         return try cmdGetCounter(allocator, io, args);
@@ -771,264 +687,9 @@ fn readKernelModules(allocator: std.mem.Allocator, io: Io, name_pat: ?[]const u8
     return out.toOwnedSlice(allocator);
 }
 
-fn wrapCimInstances(allocator: std.mem.Allocator, class_name: []const u8, items: []const Value) ![]const Value {
-    var out = try allocator.alloc(Value, items.len);
-    for (items, 0..) |item, i| {
-        if (item == .object) {
-            const fields = try allocator.alloc(Field, item.object.fields.len + 1);
-            fields[0] = .{ .name = "ClassName", .value = .{ .string = class_name } };
-            @memcpy(fields[1..], item.object.fields);
-            out[i] = .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } };
-        } else {
-            const fields = try allocator.alloc(Field, 2);
-            fields[0] = .{ .name = "ClassName", .value = .{ .string = class_name } };
-            fields[1] = .{ .name = "Value", .value = item };
-            out[i] = .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } };
-        }
-    }
-    return out;
-}
+// --- Get-HardwareInfo ---
 
-// --- Get-CimClass ---
-
-fn cmdGetCimClass(allocator: std.mem.Allocator, args: []const Arg) ![]const Value {
-    const pattern = getParamValue(args, "ClassName", 'c') orelse getParamValue(args, "Class", null) orelse firstPositional(args);
-    var out: std.ArrayList(Value) = .empty;
-    for (cim_class_specs) |spec| {
-        if (pattern) |pat| {
-            if (pat.len > 0 and !types.wildMatch(pat, spec.class_name)) continue;
-        }
-        const fields = try allocator.alloc(Field, 4);
-        fields[0] = .{ .name = "ClassName", .value = .{ .string = spec.class_name } };
-        fields[1] = .{ .name = "Namespace", .value = .{ .string = spec.namespace } };
-        fields[2] = .{ .name = "Source", .value = .{ .string = spec.source } };
-        fields[3] = .{ .name = "Summary", .value = .{ .string = spec.summary } };
-        try out.append(allocator, .{ .object = .{ .type_info = &cim_class_type, .fields = fields } });
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-// --- Get-CimInstance ---
-
-fn cmdGetCimInstance(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]const Value {
-    const class_name = getParamValue(args, "ClassName", 'c') orelse getParamValue(args, "Class", null) orelse firstPositional(args);
-    if (class_name == null or class_name.?.len == 0) {
-        return cmdGetCimClass(allocator, &.{});
-    }
-    const cn = class_name.?;
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_OperatingSystem")) {
-        const os_rel = readOsRelease(allocator, io);
-        const host = try readHostUname(allocator, io);
-        const mem = readMemSnapshot(allocator, io);
-        const fields = try allocator.alloc(Field, 7);
-        fields[0] = .{ .name = "ClassName", .value = .{ .string = "Win32_OperatingSystem" } };
-        fields[1] = .{ .name = "Caption", .value = .{ .string = os_rel.pretty_name } };
-        fields[2] = .{ .name = "Version", .value = .{ .string = host.kernel } };
-        fields[3] = .{ .name = "Hostname", .value = .{ .string = host.hostname } };
-        fields[4] = .{ .name = "Architecture", .value = .{ .string = host.arch } };
-        fields[5] = .{ .name = "FreePhysicalMemoryBytes", .value = .{ .uint_val = mem.available_bytes } };
-        fields[6] = .{ .name = "TotalVisibleMemoryBytes", .value = .{ .uint_val = mem.total_bytes } };
-        const out = try allocator.alloc(Value, 1);
-        out[0] = .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } };
-        return out;
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_ComputerSystem")) {
-        const host = try readHostUname(allocator, io);
-        const mem = readMemSnapshot(allocator, io);
-        const cpu = readCpuSnapshot(allocator, io);
-        const manufacturer = readTrimmedOr(allocator, io, "/sys/class/dmi/id/sys_vendor", "unknown");
-        const model = readTrimmedOr(allocator, io, "/sys/class/dmi/id/product_name", "unknown");
-        const fields = try allocator.alloc(Field, 6);
-        fields[0] = .{ .name = "ClassName", .value = .{ .string = "Win32_ComputerSystem" } };
-        fields[1] = .{ .name = "Name", .value = .{ .string = host.hostname } };
-        fields[2] = .{ .name = "Manufacturer", .value = .{ .string = manufacturer } };
-        fields[3] = .{ .name = "Model", .value = .{ .string = model } };
-        fields[4] = .{ .name = "TotalPhysicalMemoryBytes", .value = .{ .uint_val = mem.total_bytes } };
-        fields[5] = .{ .name = "NumberOfLogicalProcessors", .value = .{ .uint_val = cpu.logical_cores } };
-        const out = try allocator.alloc(Value, 1);
-        out[0] = .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } };
-        return out;
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_Processor")) {
-        const cpu = readCpuSnapshot(allocator, io);
-        const fields = try allocator.alloc(Field, 6);
-        fields[0] = .{ .name = "ClassName", .value = .{ .string = "Win32_Processor" } };
-        fields[1] = .{ .name = "Name", .value = .{ .string = cpu.model } };
-        fields[2] = .{ .name = "Manufacturer", .value = .{ .string = cpu.vendor } };
-        fields[3] = .{ .name = "NumberOfLogicalProcessors", .value = .{ .uint_val = cpu.logical_cores } };
-        fields[4] = .{ .name = "MaxClockSpeedMhz", .value = .{ .float_val = cpu.mhz } };
-        fields[5] = .{ .name = "CacheSize", .value = .{ .string = cpu.cache_size } };
-        const out = try allocator.alloc(Value, 1);
-        out[0] = .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } };
-        return out;
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_PhysicalMemory")) {
-        const mem = readMemSnapshot(allocator, io);
-        const fields = try allocator.alloc(Field, 5);
-        fields[0] = .{ .name = "ClassName", .value = .{ .string = "Win32_PhysicalMemory" } };
-        fields[1] = .{ .name = "TotalBytes", .value = .{ .uint_val = mem.total_bytes } };
-        fields[2] = .{ .name = "AvailableBytes", .value = .{ .uint_val = mem.available_bytes } };
-        fields[3] = .{ .name = "UsedBytes", .value = .{ .uint_val = mem.used_bytes } };
-        fields[4] = .{ .name = "SwapTotalBytes", .value = .{ .uint_val = mem.swap_total_bytes } };
-        const out = try allocator.alloc(Value, 1);
-        out[0] = .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } };
-        return out;
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_BIOS")) {
-        const vendor = readTrimmedOr(allocator, io, "/sys/class/dmi/id/bios_vendor", "unknown");
-        const version = readTrimmedOr(allocator, io, "/sys/class/dmi/id/bios_version", "unknown");
-        const release_date = readTrimmedOr(allocator, io, "/sys/class/dmi/id/bios_date", "");
-        const fields = try allocator.alloc(Field, 4);
-        fields[0] = .{ .name = "ClassName", .value = .{ .string = "Win32_BIOS" } };
-        fields[1] = .{ .name = "Vendor", .value = .{ .string = vendor } };
-        fields[2] = .{ .name = "Version", .value = .{ .string = version } };
-        fields[3] = .{ .name = "ReleaseDate", .value = .{ .string = release_date } };
-        const out = try allocator.alloc(Value, 1);
-        out[0] = .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } };
-        return out;
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_BaseBoard")) {
-        const manufacturer = readTrimmedOr(allocator, io, "/sys/class/dmi/id/board_vendor", "unknown");
-        const product = readTrimmedOr(allocator, io, "/sys/class/dmi/id/board_name", "unknown");
-        const version = readTrimmedOr(allocator, io, "/sys/class/dmi/id/board_version", "");
-        const fields = try allocator.alloc(Field, 4);
-        fields[0] = .{ .name = "ClassName", .value = .{ .string = "Win32_BaseBoard" } };
-        fields[1] = .{ .name = "Manufacturer", .value = .{ .string = manufacturer } };
-        fields[2] = .{ .name = "Product", .value = .{ .string = product } };
-        fields[3] = .{ .name = "Version", .value = .{ .string = version } };
-        const out = try allocator.alloc(Value, 1);
-        out[0] = .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } };
-        return out;
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_VideoController")) {
-        const gpus = try readGpuSnapshots(allocator, io);
-        var out = try allocator.alloc(Value, gpus.len);
-        for (gpus, 0..) |g, i| {
-            const fields = try allocator.alloc(Field, 6);
-            fields[0] = .{ .name = "ClassName", .value = .{ .string = "Win32_VideoController" } };
-            fields[1] = .{ .name = "Card", .value = .{ .string = g.card } };
-            fields[2] = .{ .name = "Driver", .value = .{ .string = g.driver } };
-            fields[3] = .{ .name = "VendorId", .value = .{ .string = g.vendor_id } };
-            fields[4] = .{ .name = "DeviceId", .value = .{ .string = g.device_id } };
-            fields[5] = .{ .name = "VramTotalBytes", .value = .{ .uint_val = g.vram_total_bytes } };
-            out[i] = .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } };
-        }
-        return out;
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_LogicalDisk")) {
-        const res = (try providers_sys.execute(allocator, io, "Get-Mount", &.{}, &.{})) orelse return &.{};
-        return wrapCimInstances(allocator, "Win32_LogicalDisk", res);
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_DiskDrive")) {
-        const res = (try providers_sys.execute(allocator, io, "Get-Disk", &.{}, &.{})) orelse return &.{};
-        return wrapCimInstances(allocator, "Win32_DiskDrive", res);
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_NetworkAdapter")) {
-        const res = (try providers_sys.execute(allocator, io, "Get-NetAdapter", &.{}, &.{})) orelse return &.{};
-        return wrapCimInstances(allocator, "Win32_NetworkAdapter", res);
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_Service")) {
-        const res = (try providers_sys.execute(allocator, io, "Get-Service", &.{}, &.{})) orelse return &.{};
-        return wrapCimInstances(allocator, "Win32_Service", res);
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_Battery")) {
-        return cimBatteryInstances(allocator, io);
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Win32_UserAccount")) {
-        return cimUserAccountInstances(allocator, io);
-    }
-
-    if (std.ascii.eqlIgnoreCase(cn, "Linux_KernelModule")) {
-        const rows = try readKernelModules(allocator, io, null);
-        var out = try allocator.alloc(Value, rows.len);
-        for (rows, 0..) |r, i| {
-            const fields = try allocator.alloc(Field, 6);
-            fields[0] = .{ .name = "ClassName", .value = .{ .string = "Linux_KernelModule" } };
-            fields[1] = .{ .name = "Name", .value = .{ .string = r.name } };
-            fields[2] = .{ .name = "SizeBytes", .value = .{ .uint_val = r.size_bytes } };
-            fields[3] = .{ .name = "Instances", .value = .{ .uint_val = r.instances } };
-            fields[4] = .{ .name = "UsedBy", .value = .{ .string = r.used_by } };
-            fields[5] = .{ .name = "State", .value = .{ .string = r.state } };
-            out[i] = .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } };
-        }
-        return out;
-    }
-
-    return &.{};
-}
-
-fn cimBatteryInstances(allocator: std.mem.Allocator, io: Io) ![]const Value {
-    var dir = Io.Dir.openDirAbsolute(io, "/sys/class/power_supply", .{ .iterate = true }) catch return &.{};
-    defer dir.close(io);
-
-    var out: std.ArrayList(Value) = .empty;
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (!std.mem.startsWith(u8, entry.name, "BAT")) continue;
-        const name = try allocator.dupe(u8, entry.name);
-        const status_path = try std.fmt.allocPrint(allocator, "/sys/class/power_supply/{s}/status", .{name});
-        const cap_path = try std.fmt.allocPrint(allocator, "/sys/class/power_supply/{s}/capacity", .{name});
-        const mfg_path = try std.fmt.allocPrint(allocator, "/sys/class/power_supply/{s}/manufacturer", .{name});
-        const model_path = try std.fmt.allocPrint(allocator, "/sys/class/power_supply/{s}/model_name", .{name});
-
-        const fields = try allocator.alloc(Field, 6);
-        fields[0] = .{ .name = "ClassName", .value = .{ .string = "Win32_Battery" } };
-        fields[1] = .{ .name = "Name", .value = .{ .string = name } };
-        fields[2] = .{ .name = "Status", .value = .{ .string = readTrimmedOr(allocator, io, status_path, "Unknown") } };
-        fields[3] = .{ .name = "CapacityPercent", .value = .{ .uint_val = readU64Or(allocator, io, cap_path, 0) } };
-        fields[4] = .{ .name = "Manufacturer", .value = .{ .string = readTrimmedOr(allocator, io, mfg_path, "") } };
-        fields[5] = .{ .name = "Model", .value = .{ .string = readTrimmedOr(allocator, io, model_path, "") } };
-        try out.append(allocator, .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } });
-    }
-    sortValuesByField(allocator, out.items, "Name");
-    return out.toOwnedSlice(allocator);
-}
-
-fn cimUserAccountInstances(allocator: std.mem.Allocator, io: Io) ![]const Value {
-    const content = readVirtualFile(allocator, io, "/etc/passwd", 1024 * 1024) catch return &.{};
-    var out: std.ArrayList(Value) = .empty;
-    var lines = std.mem.splitScalar(u8, content, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        var cols = std.mem.splitScalar(u8, line, ':');
-        const name = cols.next() orelse continue;
-        _ = cols.next() orelse continue; // password placeholder
-        const uid_tok = cols.next() orelse "0";
-        const gid_tok = cols.next() orelse "0";
-        const gecos = cols.next() orelse "";
-        const home = cols.next() orelse "";
-        const shell = cols.next() orelse "";
-
-        const fields = try allocator.alloc(Field, 7);
-        fields[0] = .{ .name = "ClassName", .value = .{ .string = "Win32_UserAccount" } };
-        fields[1] = .{ .name = "Name", .value = .{ .string = name } };
-        fields[2] = .{ .name = "Uid", .value = .{ .uint_val = std.fmt.parseInt(u64, uid_tok, 10) catch 0 } };
-        fields[3] = .{ .name = "Gid", .value = .{ .uint_val = std.fmt.parseInt(u64, gid_tok, 10) catch 0 } };
-        fields[4] = .{ .name = "FullName", .value = .{ .string = gecos } };
-        fields[5] = .{ .name = "HomeDirectory", .value = .{ .string = home } };
-        fields[6] = .{ .name = "Shell", .value = .{ .string = shell } };
-        try out.append(allocator, .{ .object = .{ .type_info = &cim_instance_type, .fields = fields } });
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-// --- Get-ComputerInfo ---
-
-fn cmdGetComputerInfo(allocator: std.mem.Allocator, io: Io) ![]const Value {
+fn cmdGetHardwareInfo(allocator: std.mem.Allocator, io: Io) ![]const Value {
     const host = try readHostUname(allocator, io);
     const os_rel = readOsRelease(allocator, io);
     const cpu = readCpuSnapshot(allocator, io);
@@ -1120,15 +781,15 @@ fn cmdGetCounter(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]con
     } else |_| {}
 
     var out: std.ArrayList(Value) = .empty;
-    try appendCounter(allocator, &out, filter, "\\Processor(_Total)\\Load 1m", load1, "load");
-    try appendCounter(allocator, &out, filter, "\\Processor(_Total)\\Load 5m", load5, "load");
-    try appendCounter(allocator, &out, filter, "\\Processor(_Total)\\Load 15m", load15, "load");
-    try appendCounter(allocator, &out, filter, "\\Memory\\Available MiB", mem_avail_mib, "MiB");
-    try appendCounter(allocator, &out, filter, "\\Memory\\Used %", mem.used_percent, "%");
-    try appendCounter(allocator, &out, filter, "\\Swap\\Used MiB", swap_used_mib, "MiB");
-    try appendCounter(allocator, &out, filter, "\\System\\Context Switches", ctxt, "count");
-    try appendCounter(allocator, &out, filter, "\\System\\Interrupts", intr, "count");
-    try appendCounter(allocator, &out, filter, "\\System\\Running Processes", procs_running, "count");
+    try appendCounter(allocator, &out, filter, "cpu/load_1m", load1, "load");
+    try appendCounter(allocator, &out, filter, "cpu/load_5m", load5, "load");
+    try appendCounter(allocator, &out, filter, "cpu/load_15m", load15, "load");
+    try appendCounter(allocator, &out, filter, "mem/available_mib", mem_avail_mib, "MiB");
+    try appendCounter(allocator, &out, filter, "mem/used_pct", mem.used_percent, "%");
+    try appendCounter(allocator, &out, filter, "swap/used_mib", swap_used_mib, "MiB");
+    try appendCounter(allocator, &out, filter, "kernel/context_switches", ctxt, "count");
+    try appendCounter(allocator, &out, filter, "kernel/interrupts", intr, "count");
+    try appendCounter(allocator, &out, filter, "kernel/procs_running", procs_running, "count");
     return out.toOwnedSlice(allocator);
 }
 
@@ -1188,14 +849,8 @@ fn cmdGetCulture(
         "C";
 
     const lc_all = nonEmptyEnv(environ, "LC_ALL");
-    const lc_time = if (is_ui)
-        (lc_all orelse nonEmptyEnv(environ, "LC_TIME") orelse primary_raw)
-    else
-        (lc_all orelse nonEmptyEnv(environ, "LC_TIME") orelse primary_raw);
-    const lc_numeric = if (is_ui)
-        (lc_all orelse nonEmptyEnv(environ, "LC_NUMERIC") orelse primary_raw)
-    else
-        (lc_all orelse nonEmptyEnv(environ, "LC_NUMERIC") orelse primary_raw);
+    const lc_time = lc_all orelse nonEmptyEnv(environ, "LC_TIME") orelse primary_raw;
+    const lc_numeric = lc_all orelse nonEmptyEnv(environ, "LC_NUMERIC") orelse primary_raw;
 
     const parts = parseLocaleParts(primary_raw);
 
@@ -1395,94 +1050,31 @@ fn cmdGetDisplay(allocator: std.mem.Allocator, io: Io) ![]const Value {
 // --- Tests ---
 
 test "exported metadata counts" {
-    try std.testing.expectEqual(@as(usize, 11), cim_type_infos.len);
-    try std.testing.expectEqual(@as(usize, 12), cim_cmdlets.len);
-    try std.testing.expectEqual(@as(usize, 14), cim_class_specs.len);
+    try std.testing.expectEqual(@as(usize, 9), hw_type_infos.len);
+    try std.testing.expectEqual(@as(usize, 10), hw_cmdlets.len);
 }
 
-test "Get-CimClass lists and filters classes" {
+test "Get-HardwareInfo live query and aliases" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var env = std.process.Environ.Map.init(a);
 
-    const all = (try execute(a, std.testing.io, &env, "Get-CimClass", &.{}, &.{})).?;
-    try std.testing.expectEqual(@as(usize, 14), all.len);
-    try std.testing.expectEqual(types.TypeId.cim_class, all[0].object.type_info.id);
-
-    const win_args = [_]Arg{
-        .{ .kind = .param, .text = "ClassName" },
-        .{ .kind = .word, .text = "Win32_*" },
-    };
-    const win = (try execute(a, std.testing.io, &env, "gcls", &win_args, &.{})).?;
-    try std.testing.expectEqual(@as(usize, 13), win.len);
-
-    // Omitting -ClassName on Get-CimInstance lists available CIM classes.
-    const from_gcim = (try execute(a, std.testing.io, &env, "Get-CimInstance", &.{}, &.{})).?;
-    try std.testing.expectEqual(@as(usize, 14), from_gcim.len);
+    for ([_][]const u8{ "Get-HardwareInfo", "hwinfo", "compinfo" }) |cmd| {
+        const res = (try execute(a, std.testing.io, &env, cmd, &.{}, &.{})).?;
+        try std.testing.expectEqual(@as(usize, 1), res.len);
+        const obj = res[0].object;
+        try std.testing.expectEqual(types.TypeId.computer_info, obj.type_info.id);
+        try std.testing.expectEqualStrings("Linux.HardwareInfo", obj.type_info.name);
+        try std.testing.expect(obj.getField("Hostname").?.string.len > 0);
+        try std.testing.expect(obj.getField("Kernel").?.string.len > 0);
+        try std.testing.expect(obj.getField("LogicalCores").?.uint_val >= 1);
+        try std.testing.expect(obj.getField("TotalMemoryBytes").?.uint_val > 0);
+        try std.testing.expect(obj.getField("UptimeSeconds").?.float_val > 0.0);
+    }
 }
 
-test "Get-CimInstance live queries across core classes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var env = std.process.Environ.Map.init(a);
-
-    // Win32_OperatingSystem (case-insensitive via gwmi alias)
-    const os_args = [_]Arg{.{ .kind = .word, .text = "win32_operatingsystem" }};
-    const os_res = (try execute(a, std.testing.io, &env, "gwmi", &os_args, &.{})).?;
-    try std.testing.expectEqual(@as(usize, 1), os_res.len);
-    try std.testing.expectEqualStrings("Win32_OperatingSystem", os_res[0].object.getField("ClassName").?.string);
-    try std.testing.expect(os_res[0].object.getField("Hostname").?.string.len > 0);
-    try std.testing.expect(os_res[0].object.getField("TotalVisibleMemoryBytes").?.uint_val > 0);
-
-    // Win32_Processor via -Class flag
-    const cpu_args = [_]Arg{
-        .{ .kind = .param, .text = "Class" },
-        .{ .kind = .word, .text = "Win32_Processor" },
-    };
-    const cpu_res = (try execute(a, std.testing.io, &env, "Get-WmiObject", &cpu_args, &.{})).?;
-    try std.testing.expectEqual(@as(usize, 1), cpu_res.len);
-    try std.testing.expect(cpu_res[0].object.getField("NumberOfLogicalProcessors").?.uint_val >= 1);
-
-    // Win32_BIOS
-    const bios_args = [_]Arg{.{ .kind = .word, .text = "Win32_BIOS" }};
-    const bios_res = (try execute(a, std.testing.io, &env, "gcim", &bios_args, &.{})).?;
-    try std.testing.expectEqual(@as(usize, 1), bios_res.len);
-    try std.testing.expect(bios_res[0].object.getField("Vendor").?.string.len > 0);
-
-    // Win32_LogicalDisk (delegated to providers_sys Get-Mount)
-    const disk_args = [_]Arg{.{ .kind = .word, .text = "Win32_LogicalDisk" }};
-    const disk_res = (try execute(a, std.testing.io, &env, "Get-CimInstance", &disk_args, &.{})).?;
-    try std.testing.expect(disk_res.len >= 1);
-    try std.testing.expectEqualStrings("Win32_LogicalDisk", disk_res[0].object.getField("ClassName").?.string);
-    try std.testing.expect(disk_res[0].object.getField("MountPoint") != null);
-
-    // Linux_KernelModule
-    const mod_args = [_]Arg{.{ .kind = .word, .text = "Linux_KernelModule" }};
-    const mod_res = (try execute(a, std.testing.io, &env, "Get-CimInstance", &mod_args, &.{})).?;
-    try std.testing.expect(mod_res.len >= 1);
-    try std.testing.expectEqualStrings("Linux_KernelModule", mod_res[0].object.getField("ClassName").?.string);
-}
-
-test "Get-ComputerInfo live query" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var env = std.process.Environ.Map.init(a);
-
-    const res = (try execute(a, std.testing.io, &env, "Get-ComputerInfo", &.{}, &.{})).?;
-    try std.testing.expectEqual(@as(usize, 1), res.len);
-    const obj = res[0].object;
-    try std.testing.expectEqual(types.TypeId.computer_info, obj.type_info.id);
-    try std.testing.expect(obj.getField("Hostname").?.string.len > 0);
-    try std.testing.expect(obj.getField("Kernel").?.string.len > 0);
-    try std.testing.expect(obj.getField("LogicalCores").?.uint_val >= 1);
-    try std.testing.expect(obj.getField("TotalMemoryBytes").?.uint_val > 0);
-    try std.testing.expect(obj.getField("UptimeSeconds").?.float_val > 0.0);
-}
-
-test "Get-Counter live query and wildcard filter" {
+test "Get-Counter live query with Linux paths and wildcard filter" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1491,13 +1083,30 @@ test "Get-Counter live query and wildcard filter" {
     const all = (try execute(a, std.testing.io, &env, "Get-Counter", &.{}, &.{})).?;
     try std.testing.expectEqual(@as(usize, 9), all.len);
     try std.testing.expectEqual(types.TypeId.perf_counter, all[0].object.type_info.id);
+    for (all) |item| {
+        const path = item.object.getField("Counter").?.string;
+        try std.testing.expect(std.mem.indexOfScalar(u8, path, '\\') == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, path, '/') != null);
+    }
 
     const mem_args = [_]Arg{
         .{ .kind = .param, .text = "Counter" },
-        .{ .kind = .word, .text = "*Memory*" },
+        .{ .kind = .word, .text = "mem/*" },
     };
     const mem = (try execute(a, std.testing.io, &env, "gcnt", &mem_args, &.{})).?;
     try std.testing.expectEqual(@as(usize, 2), mem.len);
+
+    const cpu_args = [_]Arg{.{ .kind = .word, .text = "cpu/*" }};
+    const cpu = (try execute(a, std.testing.io, &env, "Get-Counter", &cpu_args, &.{})).?;
+    try std.testing.expectEqual(@as(usize, 3), cpu.len);
+
+    const kern_args = [_]Arg{.{ .kind = .word, .text = "kernel/*" }};
+    const kern = (try execute(a, std.testing.io, &env, "Get-Counter", &kern_args, &.{})).?;
+    try std.testing.expectEqual(@as(usize, 3), kern.len);
+
+    const swap_args = [_]Arg{.{ .kind = .word, .text = "swap/*" }};
+    const swap = (try execute(a, std.testing.io, &env, "Get-Counter", &swap_args, &.{})).?;
+    try std.testing.expectEqual(@as(usize, 1), swap.len);
 }
 
 test "Get-Culture and Get-UICulture parse environment" {
@@ -1519,7 +1128,7 @@ test "Get-Culture and Get-UICulture parse environment" {
     try std.testing.expectEqualStrings("de_DE.UTF-8", cult[0].object.getField("LcTime").?.string);
     try std.testing.expectEqualStrings("C", cult[0].object.getField("LcNumeric").?.string);
 
-    const uicult = (try execute(a, std.testing.io, &env, "Get-UICulture", &.{}, &.{})).?;
+    const uicult = (try execute(a, std.testing.io, &env, "guicult", &.{}, &.{})).?;
     try std.testing.expectEqualStrings("fr_FR.UTF-8", uicult[0].object.getField("Name").?.string);
     try std.testing.expectEqualStrings("fr", uicult[0].object.getField("Language").?.string);
     try std.testing.expectEqualStrings("FR", uicult[0].object.getField("Region").?.string);
@@ -1537,7 +1146,7 @@ test "Get-KernelModule live query" {
     try std.testing.expect(res[0].object.getField("Name").?.string.len > 0);
 }
 
-test "Get-Sysctl live query and wildcard" {
+test "Get-Sysctl live query, wildcard, and traversal rejection" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1552,21 +1161,32 @@ test "Get-Sysctl live query and wildcard" {
     const vm_args = [_]Arg{.{ .kind = .word, .text = "vm.*" }};
     const vm = (try execute(a, std.testing.io, &env, "gsysctl", &vm_args, &.{})).?;
     try std.testing.expect(vm.len >= 1);
+
+    const bad_args = [_]Arg{.{ .kind = .word, .text = "../etc/passwd" }};
+    const bad = (try execute(a, std.testing.io, &env, "Get-Sysctl", &bad_args, &.{})).?;
+    try std.testing.expectEqual(@as(usize, 0), bad.len);
 }
 
-test "Get-CpuInfo and Get-MemoryInfo live queries" {
+test "Get-CpuInfo live query" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var env = std.process.Environ.Map.init(a);
 
-    const cpu = (try execute(a, std.testing.io, &env, "Get-CpuInfo", &.{}, &.{})).?;
+    const cpu = (try execute(a, std.testing.io, &env, "lscpu", &.{}, &.{})).?;
     try std.testing.expectEqual(@as(usize, 1), cpu.len);
     try std.testing.expectEqual(types.TypeId.cpu_info, cpu[0].object.type_info.id);
     try std.testing.expect(cpu[0].object.getField("LogicalCores").?.uint_val >= 1);
     try std.testing.expect(cpu[0].object.getField("Model").?.string.len > 0);
+}
 
-    const mem = (try execute(a, std.testing.io, &env, "Get-MemoryInfo", &.{}, &.{})).?;
+test "Get-MemoryInfo live query" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+
+    const mem = (try execute(a, std.testing.io, &env, "free", &.{}, &.{})).?;
     try std.testing.expectEqual(@as(usize, 1), mem.len);
     try std.testing.expectEqual(types.TypeId.memory_info, mem[0].object.type_info.id);
     try std.testing.expect(mem[0].object.getField("TotalBytes").?.uint_val > 0);
@@ -1574,7 +1194,7 @@ test "Get-CpuInfo and Get-MemoryInfo live queries" {
     try std.testing.expect(pct >= 0.0 and pct <= 100.0);
 }
 
-test "Get-GpuInfo and Get-Display live queries" {
+test "Get-GpuInfo live query" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1584,12 +1204,18 @@ test "Get-GpuInfo and Get-Display live queries" {
     try std.testing.expect(gpus.len >= 1);
     try std.testing.expectEqual(types.TypeId.gpu_info, gpus[0].object.type_info.id);
     try std.testing.expect(std.mem.startsWith(u8, gpus[0].object.getField("Card").?.string, "card"));
+}
+
+test "Get-Display live query and unhandled dispatch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
 
     const displays = (try execute(a, std.testing.io, &env, "Get-Display", &.{}, &.{})).?;
     try std.testing.expect(displays.len >= 1);
     try std.testing.expectEqual(types.TypeId.display_info, displays[0].object.type_info.id);
     try std.testing.expect(std.mem.startsWith(u8, displays[0].object.getField("Connector").?.string, "card"));
 
-    // Unhandled cmdlet returns null.
     try std.testing.expect((try execute(a, std.testing.io, &env, "Get-NonExistent", &.{}, &.{})) == null);
 }

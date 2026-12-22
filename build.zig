@@ -33,6 +33,7 @@ pub fn build(b: *std.Build) void {
     }
 
     b.installArtifact(exe);
+    b.installFile("man/uush.1", "share/man/man1/uush.1");
 
     const run_step = b.step("run", "Run uush");
     const run_cmd = b.addRunArtifact(exe);

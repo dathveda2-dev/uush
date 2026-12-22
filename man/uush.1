@@ -1,0 +1,743 @@
+.TH UUSH 1 "2026-12-22" "uush 0.6.0" "User Commands"
+.SH NAME
+uush \- deterministic, self-describing, Linux-native object shell
+.SH SYNOPSIS
+.B uush
+.RB [ \-q " | " \-\-no\-banner ]
+.RB [ \-\-no\-rc ]
+.RB [ \-l " | " \-\-login ]
+.RB [ \-v " | " \-\-version ]
+.RB [ \-h " | " \-\-help ]
+.RB [ \-c
+.I command
+|
+.I script
+.RI [ args ...]]
+.SH DESCRIPTION
+.B uush
+(UU-Shell, inspired by IC2's UU-Matter) is a fast, single-binary,
+deterministic, self-describing, Linux-native object shell written in Zig
+(using the
+.I zig-unchained
+release configuration).
+Built-in cmdlets exchange typed, reflected Linux objects rather than
+brittle column-aligned text tables, allowing direct filtering, sorting,
+projection, aggregation, and serialization across structured pipelines.
+.PP
+.B uush
+introspects the Linux kernel and userspace directly via
+.IR /proc ,
+.IR /sys ,
+.BR statfs (2),
+.BR AF_NETLINK ,
+OpenRC/systemd service managers, and native package databases (Portage,
+dpkg, pacman, and Flatpak).
+It combines live
+.IR O (depth)
+streaming recursive filesystem walks, seamless POSIX interoperability,
+and first-class shell ricing support (Starship, Oh-My-Posh, zoxide,
+and OSC 7/133 terminal integration).
+.PP
+.B uush
+is a Linux-native object shell, not a Windows
+.I \&.ps1
+emulator.
+Its
+.I Verb\-Noun
+naming and pipeline reflection model are adopted for discoverability and
+composability while keeping Linux paths, signals, permissions, and tools
+first-class.
+.SH OPTIONS
+.TP
+.BI \-c " command"
+Execute
+.I command
+non-interactively and exit with its status code.
+.TP
+.BR \-q ", " \-\-no\-banner
+Suppress the interactive startup banner (also controlled by
+.BR UUSH_NO_BANNER ).
+.TP
+.B \-\-no\-rc
+Skip loading startup configuration files
+.RI ( \(ti/.uushrc
+and
+.IR \(ti/.config/uush/init.uush ).
+.TP
+.BR \-l ", " \-\-login
+Run as a login shell.
+.TP
+.BR \-v ", " \-\-version
+Print the
+.B uush
+version and exit.
+.TP
+.BR \-h ", " \-\-help
+Display usage information and exit.
+.TP
+.IR script " [" args ...]
+Read and execute commands from the file
+.I script
+with optional positional arguments.
+.SH "SYNTAX & PIPELINES"
+.SS "Cmdlets, Aliases, and Parameters"
+Built-in commands follow the
+.I Verb\-Noun
+convention (for example,
+.BR Get\-Process ,
+.BR Get\-ChildItem ,
+.BR Where\-Object )
+and resolve case-insensitively along with short aliases.
+Parameters use a leading hyphen
+.RI ( \-Name ,
+.IR \-First ,
+.IR \-Recurse )
+or positional binding.
+.SS "Filter Blocks and Operators"
+Script blocks enclosed in
+.B { ... }
+evaluate against the current pipeline object bound to
+.BR $_ .
+Supported comparison and boolean operators include:
+.BR \-eq ,
+.BR \-ne ,
+.BR \-gt ,
+.BR \-ge ,
+.BR \-lt ,
+.BR \-le ,
+.BR \-like
+(glob match),
+.BR \-match
+(pattern match),
+.BR \-ceq
+(case-sensitive equality),
+.BR \-and ,
+.BR \-or ,
+and
+.BR \-not .
+Binary byte literals such as
+.BR 500MB ,
+.BR 2GB ,
+and
+.B 1.5GiB
+are parsed natively into typed numeric sizes.
+.SS "Control Flow, Substitution, and Redirection"
+Commands may be chained with
+.B ;
+(sequence),
+.B &&
+(run if previous succeeded), and
+.B ||
+(run if previous failed).
+Command substitution
+.B $(...)
+captures command output inline.
+Standard output redirection supports overwrite
+.RB ( > )
+and append
+.RB ( >> ).
+.SS "Variables"
+Session variables are assigned with
+.B $name = value
+and referenced with
+.BR $name .
+Environment variables are exposed through the
+.B $env:VAR
+namespace.
+Built-in state variables include:
+.TP
+.B $?
+Boolean success status of the last command.
+.TP
+.B $LASTEXITCODE
+Numeric exit status of the last external command.
+.TP
+.B $PWD
+Current working directory.
+.TP
+.B $HOME
+Current user's home directory.
+.TP
+.B $UushVersion
+Current
+.B uush
+version string.
+.SS "Mixed Pipelines and POSIX Interop"
+External commands and built-in cmdlets compose in either direction
+across
+.B |
+pipes (for example,
+.B "ip \-j addr | ConvertFrom\-Json"
+or
+.BR "Get\-Process | grep zig" ).
+When a familiar POSIX command is invoked with flags or does not collide
+with a cmdlet, smart short-alias fallback runs the external binary
+directly (for example,
+.BR "ls \-la" ,
+.BR "uname \-sr" ,
+.BR "git status" ).
+Prefix any command with
+.B !
+(such as
+.BR !ls )
+or
+.B command
+to bypass cmdlets and aliases explicitly and execute the POSIX binary.
+.SH "STREAMING & SIGNALS"
+.B Get\-ChildItem \-Recurse
+streams filesystem entries incrementally as directories are visited,
+maintaining
+.IR O (depth)
+memory usage instead of buffering the entire directory tree first.
+When recursing from
+.IR / ,
+virtual kernel filesystems
+.RI ( /proc ,
+.IR /sys ,
+.IR /dev ,
+and
+.IR /run )
+are skipped automatically to prevent stalls and pseudo-file loops.
+.PP
+Downstream limiting operators such as
+.B "| Select\-Object \-First N"
+stop the upstream walker immediately once
+.I N
+items are yielded.
+Pressing
+.B Ctrl+C
+.RB ( SIGINT )
+cancels active walks and running pipelines cleanly and returns to the
+prompt without terminating the interactive shell.
+.SH "RICING & CUSTOMIZATION"
+.SS "Startup Files"
+On interactive startup (unless
+.B \-\-no\-rc
+is passed),
+.B uush
+sources
+.I \(ti/.uushrc
+and
+.IR \(ti/.config/uush/init.uush .
+Changes can be reloaded live in an active session with
+.B source
+or
+.BR . .
+.SS "Starship and Oh-My-Posh"
+When
+.BR starship (1)
+is available on
+.BR PATH ,
+.B uush
+detects it automatically and exports
+.B STARSHIP_SHELL=uush
+so custom Starship themes work out of the box.
+The prompt engine is configured via
+.BR Set\-Prompt :
+.TP
+.B Set\-Prompt \-Starship
+Enable Starship prompt rendering.
+.TP
+.BI "Set\-Prompt \-OhMyPosh " "[config]"
+Enable Oh-My-Posh prompt rendering with an optional theme config path.
+.TP
+.BI "Set\-Prompt \-Command " """cmd"""
+Render the left prompt by executing
+.I cmd
+with template tokens
+.BR {status} ,
+.BR {duration} ,
+.BR {cols} ,
+and
+.BR {cwd} .
+.TP
+.BI "Set\-Prompt \-RightCommand " """cmd"""
+Render a right-aligned prompt segment using the same template tokens.
+.TP
+.B Set\-Prompt \-Builtin
+Revert to the built-in
+.B uush
+prompt renderer.
+.SS "Lifecycle Hooks"
+Shell events can trigger arbitrary commands via
+.BR Set\-Hook :
+.TP
+.B ChPwd
+Fired after changing directories (for example,
+.BR "Set\-Hook \-Event ChPwd \-Command \(aqzoxide add ""$PWD""\(aq" ).
+.TP
+.B PreCmd
+Fired immediately before rendering each interactive prompt.
+.TP
+.B PreExec
+Fired immediately before executing a command line.
+.SS "User Aliases and Environment"
+Manage interactive aliases and environment variables with either
+cmdlet names or POSIX-style shorthands:
+.BR Set\-Alias
+.RB ( alias ),
+.BR Remove\-Alias
+.RB ( unalias ),
+.BR Set\-Env
+.RB ( export ),
+and
+.BR Remove\-Env
+.RB ( unset ).
+.SS "Terminal Integration"
+.B uush
+emits standard
+.B OSC 7
+working-directory notifications and
+.B OSC 133
+semantic prompt/command marks for modern terminal emulators including
+Kitty, Ghostty, WezTerm, Alacritty, Foot, and Konsole, enabling jump
+navigation, command-output selection, and accurate split inheritance.
+.SH KEYBINDINGS
+Interactive raw-mode editing supports the following shortcuts:
+.TP
+.B Tab
+Context-aware completion for cmdlets,
+.IR \-Param
+flags,
+.I $_.Property
+members,
+.B Get\-Help
+targets,
+.IR $env:
+variables, filesystem paths, and
+.B PATH
+executables.
+.TP
+.B Ctrl+R
+Incremental reverse search through persistent command history.
+.TP
+.BR Up " / " Down
+Navigate previous and next history entries.
+.TP
+.BR Left " / " Right
+Move the cursor one character backward or forward.
+.TP
+.BR Home " / " Ctrl+A
+Move the cursor to the beginning of the line.
+.TP
+.BR End " / " Ctrl+E
+Move the cursor to the end of the line.
+.TP
+.B Ctrl+K
+Kill text from the cursor to the end of the line.
+.TP
+.B Ctrl+U
+Kill text from the beginning of the line to the cursor.
+.TP
+.B Ctrl+W
+Delete the previous word.
+.TP
+.B Ctrl+L
+Clear the screen and redraw the current prompt.
+.TP
+.B Ctrl+C
+Cancel the current input line or interrupt the running command.
+.TP
+.B Ctrl+D
+Exit the shell when the input line is empty.
+.SH "BUILT-IN MODULES"
+.B uush
+organizes its reflected cmdlets into 17 built-in provider modules
+(inspectable live via
+.B Get\-Module
+and
+.BR "Get\-Command \-Module <Name>" ):
+.TP
+.B Uush.Core
+Reflection and core pipeline cmdlets:
+.BR Get\-Command ,
+.BR Get\-Member ,
+.BR Get\-Help ,
+.BR Get\-Process ,
+.BR Get\-Location ,
+.BR Set\-Location ,
+.BR Get\-Env ,
+.BR Where\-Object ,
+.BR Select\-Object ,
+.BR Sort\-Object ,
+.BR Format\-Table ,
+.BR Format\-List ,
+.BR ConvertTo\-Json ,
+.BR Clear\-Host ,
+.BR Write\-Warning .
+.TP
+.B Uush.System
+OS and service introspection:
+.BR Get\-NetAdapter ,
+.BR Get\-NetConnection ,
+.BR Get\-Disk ,
+.BR Get\-Mount
+.RI ( statfs (2)),
+.BR Get\-SystemInfo ,
+.BR Get\-Service
+(OpenRC/systemd),
+.BR Stop\-Process .
+.TP
+.B Uush.Filesystem
+Streaming filesystem operations:
+.BR Get\-ChildItem ,
+.BR Get\-Item ,
+.BR Get\-Content ,
+.BR Set\-Content ,
+.BR Add\-Content ,
+.BR Select\-String ,
+.BR New\-Item ,
+.BR Remove\-Item ,
+.BR Copy\-Item ,
+.BR Move\-Item ,
+.BR Test\-Path .
+.TP
+.B Uush.Language
+Variables and functional pipeline stages:
+.BR Get\-Variable ,
+.BR Set\-Variable ,
+.BR Remove\-Variable ,
+.BR Write\-Output ,
+.BR Measure\-Object ,
+.BR Group\-Object ,
+.BR ForEach\-Object ,
+.BR ConvertFrom\-Json ,
+.BR Tee\-Object .
+.TP
+.B Uush.Utility
+Time, hashing, CSV/HTML, and output helpers:
+.BR Get\-Date ,
+.BR Get\-Uptime ,
+.BR Get\-Random ,
+.BR Start\-Sleep ,
+.BR Get\-FileHash ,
+.BR Get\-Unique ,
+.BR Compare\-Object ,
+.BR ConvertTo\-Csv ,
+.BR ConvertFrom\-Csv ,
+.BR Export\-Csv ,
+.BR Import\-Csv ,
+.BR ConvertTo\-Html ,
+.BR Out\-File ,
+.BR Out\-Null ,
+.BR Out\-String ,
+.BR Write\-Host ,
+.BR New\-Guid .
+.TP
+.B Uush.Path
+Path manipulation, permissions, archives, and history:
+.BR Split\-Path ,
+.BR Join\-Path ,
+.BR Resolve\-Path ,
+.BR Push\-Location ,
+.BR Pop\-Location ,
+.BR Clear\-Content ,
+.BR Rename\-Item ,
+.BR Get\-ItemProperty ,
+.BR Set\-ItemProperty ,
+.BR New\-Symlink ,
+.BR Compress\-Archive ,
+.BR Expand\-Archive ,
+.BR Get\-History .
+.TP
+.B Uush.Admin
+Users, networking, packages, and service control:
+.BR Get\-LocalUser ,
+.BR Get\-LocalGroup ,
+.BR Get\-NetRoute ,
+.BR Get\-NetIPAddress
+.RI ( AF_NETLINK ),
+.BR Test\-NetConnection ,
+.BR Resolve\-DnsName ,
+.BR Invoke\-WebRequest ,
+.BR Invoke\-RestMethod ,
+.BR Get\-Package
+(Portage/dpkg/pacman/Flatpak),
+.BR Start\-Service ,
+.BR Stop\-Service ,
+.BR Restart\-Service ,
+.BR Get\-Module ,
+.BR Get\-Alias .
+.TP
+.B Uush.Hardware
+Host processes, encoding, clipboard, and hardware buses:
+.BR Get\-Host ,
+.BR Get\-TimeZone ,
+.BR Start\-Process ,
+.BR Wait\-Process ,
+.BR Format\-Hex ,
+.BR ConvertTo\-Base64 ,
+.BR ConvertFrom\-Base64 ,
+.BR Test\-Json ,
+.BR Get\-Clipboard ,
+.BR Set\-Clipboard ,
+.BR Get\-Battery ,
+.BR Get\-Thermal ,
+.BR Get\-PciDevice ,
+.BR Get\-UsbDevice .
+.TP
+.B Uush.LinuxHw
+DMI, kernel counters, CPU/memory/GPU, and displays:
+.BR Get\-HardwareInfo ,
+.BR Get\-Counter ,
+.BR Get\-Culture ,
+.BR Get\-UICulture ,
+.BR Get\-KernelModule ,
+.BR Get\-Sysctl ,
+.BR Get\-CpuInfo ,
+.BR Get\-MemoryInfo ,
+.BR Get\-GpuInfo ,
+.BR Get\-Display .
+.TP
+.B Uush.Shell
+Shell metadata, streams, prompts, and formatters:
+.BR Get\-Verb ,
+.BR Get\-Version ,
+.BR Clear\-History ,
+.BR Clear\-Variable ,
+.BR Write\-Verbose ,
+.BR Write\-Debug ,
+.BR Write\-Information ,
+.BR Write\-Error ,
+.BR Read\-Host ,
+.BR Format\-Wide ,
+.BR Format\-Custom ,
+.BR Get\-Error .
+.TP
+.B Uush.NetText
+Network diagnostics and structured text formats:
+.BR Test\-Connection ,
+.BR Get\-NetNeighbor ,
+.BR Get\-NetAdapterStatistics ,
+.BR Get\-DnsClientServerAddress ,
+.BR Get\-HostsEntry ,
+.BR ConvertFrom\-StringData ,
+.BR ConvertTo\-Xml ,
+.BR ConvertTo\-Yaml ,
+.BR Join\-String ,
+.BR Split\-String ,
+.BR Format\-Json ,
+.BR Get\-Acl ,
+.BR Get\-OpenFile ,
+.BR Get\-CronJob .
+.TP
+.B Uush.Desktop
+Desktop, container, audio, Git, and listening ports:
+.BR Get\-Flatpak ,
+.BR Get\-Container ,
+.BR Get\-AudioDevice ,
+.BR Get\-GitStatus ,
+.BR Get\-GitLog ,
+.BR Get\-GitBranch ,
+.BR Get\-Port ,
+.BR Get\-LoginSession ,
+.BR Get\-Font ,
+.BR Get\-ShellBenchmark .
+.TP
+.B Uush.Text
+Pipeline slicing, string transforms, and hashing:
+.BR Skip\-Object ,
+.BR Get\-Count ,
+.BR Reverse\-Object ,
+.BR Format\-Number ,
+.BR ConvertTo\-Lower ,
+.BR ConvertTo\-Upper ,
+.BR Edit\-String ,
+.BR Trim\-String ,
+.BR Measure\-String ,
+.BR ConvertTo\-UrlEncoded ,
+.BR ConvertFrom\-UrlEncoded ,
+.BR Get\-Hash ,
+.BR New\-Password ,
+.BR ConvertFrom\-Hex .
+.TP
+.B Uush.Kernel
+Linux kernel subsystems, cgroups, namespaces, and logs:
+.BR Get\-Partition ,
+.BR Get\-Swap ,
+.BR Get\-LoadAverage ,
+.BR Get\-Cgroup ,
+.BR Get\-Limit ,
+.BR Get\-ProcessTree ,
+.BR Get\-Interrupt ,
+.BR Get\-FileSystem ,
+.BR Get\-KernelLog ,
+.BR Get\-Syslog ,
+.BR Get\-Capabilities ,
+.BR Get\-Namespace ,
+.BR Get\-LoggedInUser ,
+.BR Get\-BootInfo .
+.TP
+.B Uush.Dev
+Developer inspection, ELF parsing, deduplication, and Git:
+.BR Get\-EnvPath ,
+.BR Find\-Executable ,
+.BR Get\-GitDiff ,
+.BR Get\-GitTag ,
+.BR Get\-GitRemote ,
+.BR Get\-ElfInfo ,
+.BR Get\-MimeType ,
+.BR ConvertFrom\-Ini ,
+.BR ConvertFrom\-Toml ,
+.BR Find\-DuplicateFile
+(BLAKE3),
+.BR Get\-LineCount ,
+.BR Test\-Port .
+.TP
+.B Uush.PSCompat
+Custom object construction, sequences, size conversion, and diffs:
+.BR New\-Object
+.RI ( Uush.CustomObject ),
+.BR Add\-Member ,
+.BR Select\-Expand ,
+.BR Get\-Range ,
+.BR Get\-Timestamp ,
+.BR Convert\-Size ,
+.BR Get\-Calendar ,
+.BR Get\-Tree ,
+.BR Get\-Diff ,
+.BR Get\-ShellStats .
+.TP
+.B Uush.Ricing
+Prompt customization, lifecycle hooks, aliases, and environment helpers:
+.BR Set\-Prompt ,
+.BR Set\-Hook ,
+.BR Set\-Alias ,
+.BR Remove\-Alias ,
+.BR Set\-Env ,
+.BR Remove\-Env .
+.SH ENVIRONMENT
+.TP
+.B UUSH_PROMPT
+Override the default prompt format or command.
+.TP
+.B UUSH_NO_BANNER
+When set to a non-empty value, suppress the startup banner.
+.TP
+.B NO_COLOR
+When set, disable ANSI color output and syntax highlighting.
+.TP
+.B STARSHIP_SHELL
+Set to
+.B uush
+when invoking Starship for prompt rendering.
+.TP
+.B STARSHIP_CONFIG
+Path to a custom Starship TOML configuration file.
+.TP
+.B SHLVL
+Shell nesting depth, incremented automatically on startup.
+.TP
+.B SHELL
+Path to the user's preferred login shell.
+.TP
+.B HOME
+Base directory for startup files and persistent history.
+.TP
+.B PATH
+Colon-separated search path for external executables and prompt tools.
+.TP
+.B TERM
+Terminal type used for ANSI capabilities and OSC integration.
+.SH FILES
+.TP
+.I \(ti/.uushrc
+Primary interactive startup script.
+.TP
+.I \(ti/.config/uush/init.uush
+XDG-compliant interactive initialization script.
+.TP
+.I \(ti/.uush_history
+Persistent interactive command history file.
+.SH EXAMPLES
+List the five largest files under
+.I /var/log
+using streaming recursion:
+.PP
+.RS 4
+.nf
+uush> Get\-ChildItem \-Recurse \-File /var/log | Sort\-Object \-Property Size \-Descending | Select\-Object \-First 5
+.fi
+.RE
+.PP
+Filter running processes consuming more than 500 MB of resident memory:
+.PP
+.RS 4
+.nf
+uush> Get\-Process | Where\-Object { $_.Rss \-gt 500MB } | Format\-Table Name,Pid,Rss
+.fi
+.RE
+.PP
+Inspect listening TCP/UDP ports mapped to their owning process names:
+.PP
+.RS 4
+.nf
+uush> Get\-Port | Sort\-Object \-Property Port | Format\-Table Port,Proto,Pid,ProcessName
+.fi
+.RE
+.PP
+Parse structured output from an external Linux tool into objects:
+.PP
+.RS 4
+.nf
+uush> ip \-j addr | ConvertFrom\-Json | Select\-Object ifname,operstate
+.fi
+.RE
+.PP
+Find duplicate files using BLAKE3 content hashing:
+.PP
+.RS 4
+.nf
+uush> Find\-DuplicateFile \-Path \(ti/Downloads | Format\-Table Hash,Size,Path
+.fi
+.RE
+.PP
+Inspect an ELF binary header and count lines of code in a project:
+.PP
+.RS 4
+.nf
+uush> Get\-ElfInfo zig\-out/bin/uush | Format\-List
+uush> Get\-LineCount \-Path src
+.fi
+.RE
+.PP
+Discover installed packages and inspect hardware summary:
+.PP
+.RS 4
+.nf
+uush> Get\-Package | Where\-Object { $_.Name \-like "*zig*" }
+uush> Get\-HardwareInfo | Format\-List
+.fi
+.RE
+.PP
+Configure Starship, zoxide, and aliases in
+.IR \(ti/.uushrc :
+.PP
+.RS 4
+.nf
+# \(ti/.uushrc
+Set\-Prompt \-Starship
+Set\-Hook \-Event ChPwd \-Command \(aqzoxide add "$PWD"\(aq
+Set\-Alias \-Name ll \-Value \(aqGet\-ChildItem \-Force\(aq
+Set\-Env \-Name EDITOR \-Value nvim
+.fi
+.RE
+.SH "EXIT STATUS"
+.B uush
+exits with
+.B 0
+when all commands succeed, or with the exit status of the last
+executed command (or
+.B 1
+on fatal syntax or runtime errors).
+When executed with
+.B \-c
+or a script file, the exit status reflects the final command executed.
+.SH "SEE ALSO"
+.BR sh (1),
+.BR starship (1),
+.BR zoxide (1),
+.BR man (1)
+.SH AUTHOR
+dathveda2-dev
+.RI < https://github.com/dathveda2-dev/uush >

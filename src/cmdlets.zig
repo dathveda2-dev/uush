@@ -8,7 +8,7 @@ const providers_util = @import("providers_util.zig");
 const providers_path = @import("providers_path.zig");
 const providers_admin = @import("providers_admin.zig");
 const providers_extra = @import("providers_extra.zig");
-const providers_cim = @import("providers_cim.zig");
+const providers_hw = @import("providers_hw.zig");
 const providers_pscore = @import("providers_pscore.zig");
 const providers_net_text = @import("providers_net_text.zig");
 const providers_desktop = @import("providers_desktop.zig");
@@ -16,6 +16,7 @@ const providers_text = @import("providers_text.zig");
 const providers_sys2 = @import("providers_sys2.zig");
 const providers_dev = @import("providers_dev.zig");
 const providers_pscompat = @import("providers_pscompat.zig");
+const ricing = @import("ricing.zig");
 const lang = @import("lang.zig");
 
 const Value = types.Value;
@@ -27,9 +28,12 @@ const Arg = parser.Arg;
 pub const ExecContext = struct {
     allocator: std.mem.Allocator,
     io: Io,
-    environ: *const std.process.Environ.Map,
+    environ: *std.process.Environ.Map,
     vars: *lang.VarStore,
     loc_stack: *providers_path.LocationStack,
+    prompt_cfg: *ricing.PromptConfig,
+    aliases: *ricing.AliasStore,
+    hooks: *ricing.HookStore,
     last_exit_code: u8 = 0,
 };
 
@@ -282,7 +286,7 @@ pub const registry_cmdlets = [_]CmdletInfo{
     },
 };
 
-/// Unified Reflection Registry across all built-in modules (200 cmdlets across 16 modules).
+/// Unified Reflection Registry across all built-in modules (204 cmdlets across 17 modules).
 pub const all_cmdlet_lists = [_][]const CmdletInfo{
     &registry_cmdlets,
     &providers_sys.sys_cmdlets,
@@ -292,7 +296,7 @@ pub const all_cmdlet_lists = [_][]const CmdletInfo{
     &providers_path.path_cmdlets,
     &providers_admin.admin_cmdlets,
     &providers_extra.extra_cmdlets,
-    &providers_cim.cim_cmdlets,
+    &providers_hw.hw_cmdlets,
     &providers_pscore.pscore_cmdlets,
     &providers_net_text.net_text_cmdlets,
     &providers_desktop.desktop_cmdlets,
@@ -300,6 +304,7 @@ pub const all_cmdlet_lists = [_][]const CmdletInfo{
     &providers_sys2.sys2_cmdlets,
     &providers_dev.dev_cmdlets,
     &providers_pscompat.pscompat_cmdlets,
+    &ricing.ricing_cmdlets,
 };
 
 pub const module_names = [_][]const u8{
@@ -311,14 +316,15 @@ pub const module_names = [_][]const u8{
     "Uush.Path",
     "Uush.Admin",
     "Uush.Hardware",
-    "Uush.Cim",
-    "Uush.PSCore",
+    "Uush.LinuxHw",
+    "Uush.Shell",
     "Uush.NetText",
     "Uush.Desktop",
     "Uush.Text",
     "Uush.Kernel",
     "Uush.Dev",
-    "Uush.PSCompat",
+    "Uush.Object",
+    "Uush.Ricing",
 };
 
 /// Unified TypeInfo catalog for `$_.` and `-Property` reflection & completion (107 types).
@@ -366,19 +372,16 @@ pub const all_type_infos = [_]*const TypeInfo{
     &providers_extra.usb_device_type,
     &providers_extra.started_process_type,
     &providers_extra.hex_line_type,
-    &providers_cim.cim_class_type,
-    &providers_cim.cim_instance_type,
-    &providers_cim.computer_info_type,
-    &providers_cim.perf_counter_type,
-    &providers_cim.culture_info_type,
-    &providers_cim.kernel_module_type,
-    &providers_cim.sysctl_param_type,
-    &providers_cim.cpu_info_type,
-    &providers_cim.memory_info_type,
-    &providers_cim.gpu_info_type,
-    &providers_cim.display_info_type,
+    &providers_hw.computer_info_type,
+    &providers_hw.perf_counter_type,
+    &providers_hw.culture_info_type,
+    &providers_hw.kernel_module_type,
+    &providers_hw.sysctl_param_type,
+    &providers_hw.cpu_info_type,
+    &providers_hw.memory_info_type,
+    &providers_hw.gpu_info_type,
+    &providers_hw.display_info_type,
     &providers_pscore.verb_info_type,
-    &providers_pscore.ps_drive_type,
     &providers_pscore.ps_version_type,
     &providers_net_text.ping_result_type,
     &providers_net_text.net_neighbor_type,
@@ -430,6 +433,9 @@ pub const all_type_infos = [_]*const TypeInfo{
     &providers_pscompat.size_conversion_type,
     &providers_pscompat.diff_line_type,
     &providers_pscompat.shell_stats_type,
+    &ricing.prompt_info_type,
+    &ricing.hook_info_type,
+    &ricing.user_alias_type,
 };
 
 pub fn findCmdlet(name: []const u8) ?*const CmdletInfo {
@@ -519,7 +525,7 @@ pub fn executeCmdlet(
         result.values = vals;
         return;
     }
-    if (try providers_cim.execute(ctx.allocator, ctx.io, ctx.environ, info.full_name, args, input)) |vals| {
+    if (try providers_hw.execute(ctx.allocator, ctx.io, ctx.environ, info.full_name, args, input)) |vals| {
         result.values = vals;
         return;
     }
@@ -548,6 +554,10 @@ pub fn executeCmdlet(
         return;
     }
     if (try providers_pscompat.execute(ctx.allocator, ctx.io, &all_cmdlet_lists, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try ricing.execute(ctx.allocator, ctx.io, ctx.environ, ctx.prompt_cfg, ctx.aliases, ctx.hooks, info.full_name, args, input)) |vals| {
         result.values = vals;
         return;
     }
@@ -1113,8 +1123,15 @@ test "unified reflection registry exposes 200 cmdlets with zero name/alias colli
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 200), total);
-    try std.testing.expect(findCmdlet("Get-CimInstance") != null);
+    try std.testing.expectEqual(@as(usize, 204), total);
+    try std.testing.expect(findCmdlet("Set-Prompt") != null);
+    try std.testing.expect(findCmdlet("Set-Alias") != null);
+    try std.testing.expect(findCmdlet("export") != null);
+    try std.testing.expect(findCmdlet("unset") != null);
+    try std.testing.expect(findCmdlet("Set-Hook") != null);
+    try std.testing.expect(findCmdlet("Get-HardwareInfo") != null);
+    try std.testing.expect(findCmdlet("Get-Version") != null);
+    try std.testing.expect(findCmdlet("Get-CimInstance") == null);
     try std.testing.expect(findCmdlet("Get-ElfInfo") != null);
     try std.testing.expect(findCmdlet("Find-DuplicateFile") != null);
     try std.testing.expect(findCmdlet("Get-ProcessTree") != null);

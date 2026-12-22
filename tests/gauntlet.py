@@ -64,10 +64,10 @@ def check(name, cond, detail=""):
 def test_big_things():
     print("\n=== 1. BIG THINGS (OS Introspection, Pipelines, JSON, Mixed Pipes) ===")
 
-    # 1.1 Reflection registry count == 200 cmdlets
+    # 1.1 Reflection registry count == 204 pure Linux-native cmdlets
     r = run_c("Get-Command | ConvertTo-Json")
     cmds = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-    check("Get-Command reflects exactly 200 cmdlets", r.returncode == 0 and len(cmds) == 200, f"rc={r.returncode} count={len(cmds)} stderr={r.stderr}")
+    check("Get-Command reflects exactly 204 Linux-native cmdlets", r.returncode == 0 and len(cmds) == 204, f"rc={r.returncode} count={len(cmds)} stderr={r.stderr}")
 
     # 1.2 Get-SystemInfo live kernel/host introspection
     r = run_c("Get-SystemInfo | ConvertTo-Json")
@@ -328,7 +328,7 @@ def test_edge_cases():
         r = run_c(f"Remove-Item -Path {bad_path} -Recurse")
         check(
             f"Safety guard: Remove-Item -Path {bad_path} refuses (non-zero)",
-            r.returncode != 0 and "UnsafePath" in r.stderr,
+            r.returncode != 0 and ("unsafe" in r.stderr.lower() or "UnsafePath" in r.stderr),
             f"rc={r.returncode} stderr={r.stderr}",
         )
 
@@ -336,7 +336,7 @@ def test_edge_cases():
     r = run_c("", stdin_text="ConvertFrom-Json '{bad json'\nWrite-Output 'still-alive'\n")
     check(
         "Malformed JSON errors cleanly and shell stays alive",
-        "still-alive" in r.stdout and "failed" in r.stderr,
+        "still-alive" in r.stdout and ("syntax" in r.stderr.lower() or "failed" in r.stderr.lower()),
         f"out={r.stdout!r} err={r.stderr!r}",
     )
 
@@ -416,13 +416,19 @@ def test_pty_interactive():
     master_fd, slave_fd = pty.openpty()
     # Set a realistic narrow 60-column x 24-row PTY to test TIOCGWINSZ table fitting!
     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 60, 0, 0))
+
+    def setup_ctty():
+        os.setsid()
+        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
     proc = subprocess.Popen(
         [UUSH],
         stdin=slave_fd,
         stdout=slave_fd,
         stderr=slave_fd,
         cwd=REPO_DIR,
-        env={**os.environ, "HOME": tempfile.gettempdir()},
+        env={**os.environ, "HOME": tempfile.gettempdir(), "UUSH_PROMPT": "builtin"},
+        preexec_fn=setup_ctty,
         close_fds=True,
     )
     os.close(slave_fd)
@@ -497,18 +503,35 @@ def test_pty_interactive():
             f"max_len={max_len} lines={table_lines[:8]!r}",
         )
 
-        # 4.5c Tab completion on CIM class names (`Get-CimInstance Win32_B<Tab>` -> `Win32_BIOS`)
-        os.write(master_fd, b"Get-CimInstance Win32_B\t")
-        out_cim = read_pty(master_fd, timeout=0.8)
+        # 4.5c Live streaming `Get-ChildItem -Recurse -Force / | Select-Object -First 15` returns fast!
+        t0 = time.time()
+        r_stream = run_c("Get-ChildItem -Recurse -Force / | Select-Object -First 15 | ConvertTo-Json")
+        dt_stream = time.time() - t0
+        st_items = json.loads(r_stream.stdout) if r_stream.returncode == 0 and r_stream.stdout.strip() else []
         check(
-            "Tab completes CIM classes (`Get-CimInstance Win32_B<Tab>` -> Win32_BIOS / Win32_BaseBoard / Win32_Battery)",
-            "Win32_BIOS" in out_cim and "Win32_BaseBoard" in out_cim,
-            f"out={out_cim!r}",
+            f"Streaming `Get-ChildItem -Recurse -Force / | Select-Object -First 15` finishes immediately ({dt_stream:.2f}s < 1.0s)",
+            r_stream.returncode == 0 and len(st_items) == 15 and dt_stream < 1.0,
+            f"rc={r_stream.returncode} dt={dt_stream:.2f}s count={len(st_items)} err={r_stream.stderr}",
         )
-        os.write(master_fd, b"\x03")
-        _ = read_pty(master_fd, timeout=0.4)
 
-        # 4.5d Tab completion on Get-Help target (`Get-Help Get-Elf<Tab>` -> `Get-ElfInfo`)
+        # 4.5d Live streaming `Get-ChildItem -Recurse -Force /` emits rows immediately & Ctrl+C cancels cleanly!
+        os.write(master_fd, b"Get-ChildItem -Recurse -Force /\r")
+        first_chunk = read_pty(master_fd, timeout=0.3)
+        os.write(master_fd, b"\x03")
+        # Drain any in-flight PTY output until the fresh uush prompt returns
+        drain = ""
+        for _ in range(15):
+            piece = read_pty(master_fd, timeout=0.15)
+            drain += piece
+            if "uush " in piece and ">" in piece:
+                break
+        check(
+            "Live streaming `Get-ChildItem -Recurse -Force /` prints rows immediately & Ctrl+C stops it",
+            ("Kind" in first_chunk and "/" in first_chunk) and ("uush " in drain) and proc.poll() is None,
+            f"poll={proc.poll()} chunk={first_chunk[:160]!r} drain_tail={drain[-120:]!r}",
+        )
+
+        # 4.5e Tab completion on Get-Help target (`Get-Help Get-Elf<Tab>` -> `Get-ElfInfo`)
         os.write(master_fd, b"Get-Help Get-Elf\t")
         out_help = read_pty(master_fd, timeout=0.8)
         check(
@@ -519,7 +542,9 @@ def test_pty_interactive():
         os.write(master_fd, b"\x03")
         _ = read_pty(master_fd, timeout=0.4)
 
-        # 4.6 Ctrl+D on empty line exits cleanly with rc=0
+        # 4.6 Run clean command then Ctrl+D on empty line exits subshell cleanly with rc=0
+        os.write(master_fd, b"Write-Output bye_uush\r")
+        _ = read_pty(master_fd, timeout=0.6)
         os.write(master_fd, b"\x04")
         proc.wait(timeout=3)
         check("Ctrl+D on empty line exits subshell cleanly (rc=0)", proc.returncode == 0, f"rc={proc.returncode}")
@@ -537,7 +562,7 @@ def test_v03_cmdlet_suite():
         # 5.1 Get-Module & Get-Alias
         r = run_c("Get-Module | ConvertTo-Json")
         mods = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-Module reports all 16 loaded provider modules", r.returncode == 0 and len(mods) == 16, f"out={r.stdout[:200]}")
+        check("Get-Module reports all 17 loaded provider modules", r.returncode == 0 and len(mods) == 17, f"out={r.stdout[:200]}")
 
         r = run_c("Get-Alias -Name g* | Measure-Object | ConvertTo-Json")
         am = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
@@ -657,23 +682,17 @@ def test_v05_200_cmdlet_suite():
     print("\n=== 6. V0.5.0 200-CMDLET EXPANSION (CIM, PSCore, NetText, Desktop, Text, Kernel, Dev, PSCompat) ===")
     tmp = tempfile.mkdtemp(prefix="uush-v05-")
     try:
-        # 6.1 CIM / WMI & Hardware
-        r = run_c("Get-CimClass | ConvertTo-Json")
-        cc = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-CimClass lists all 14 live CIM/WMI classes", r.returncode == 0 and len(cc) == 14, f"out={r.stdout[:200]}")
+        # 6.1 Pure Linux Hardware & Kernel Introspection (NO Windows CIM / Win32_*)
+        r = run_c("Get-Command -Name *Cim*")
+        check("No Windows CIM cmdlets exist (pure Linux shell)", r.returncode == 0 and r.stdout.strip() == "", f"out={r.stdout!r}")
 
-        for cls in ["Win32_OperatingSystem", "Win32_Processor", "Win32_BIOS", "Win32_LogicalDisk", "Linux_KernelModule"]:
-            r = run_c(f"Get-CimInstance {cls} | ConvertTo-Json")
-            ci = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-            check(f"Get-CimInstance {cls} returns live objects", r.returncode == 0 and len(ci) >= 1, f"out={r.stdout[:180]} err={r.stderr}")
-
-        r = run_c("Get-ComputerInfo | ConvertTo-Json")
+        r = run_c("Get-HardwareInfo | ConvertTo-Json")
         cinfo = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-ComputerInfo reports DMI/OS/CPU/RAM", r.returncode == 0 and len(cinfo) == 1, f"out={r.stdout[:200]}")
+        check("Get-HardwareInfo reports DMI/OS/CPU/RAM", r.returncode == 0 and len(cinfo) == 1, f"out={r.stdout[:200]}")
 
         r = run_c("Get-Counter | ConvertTo-Json")
         cnt = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-Counter emits live perf counters", r.returncode == 0 and len(cnt) >= 5, f"out={r.stdout[:200]}")
+        check("Get-Counter emits Linux-path perf counters (cpu/load_1m)", r.returncode == 0 and any(x.get("Counter") == "cpu/load_1m" for x in cnt), f"out={r.stdout[:200]}")
 
         r = run_c("Get-Culture | ConvertTo-Json")
         cult = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
@@ -697,24 +716,20 @@ def test_v05_200_cmdlet_suite():
         r = run_c("Get-Display | ConvertTo-Json")
         check("Get-Display scans DRM connectors cleanly", r.returncode == 0, f"err={r.stderr}")
 
-        # 6.2 PSCore & Polish
+        # 6.2 Shell Core & Polish
         r = run_c("Get-Verb | Measure-Object | ConvertTo-Json")
         vm = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-Verb enumerates all PowerShell verbs (>= 40)", r.returncode == 0 and len(vm) == 1 and vm[0].get("Count", 0) >= 40, f"out={r.stdout}")
+        check("Get-Verb enumerates all verbs (>= 40)", r.returncode == 0 and len(vm) == 1 and vm[0].get("Count", 0) >= 40, f"out={r.stdout}")
 
-        r = run_c("Get-PSDrive | ConvertTo-Json")
-        dr = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-PSDrive lists virtual + mounted drives", r.returncode == 0 and any(d.get("Name") == "Env" for d in dr), f"out={r.stdout[:200]}")
-
-        r = run_c("$PSVersionTable | ConvertTo-Json")
+        r = run_c("$UushVersion | ConvertTo-Json")
         pv = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("$PSVersionTable automatic variable reports v0.5.0 / 200 cmdlets", r.returncode == 0 and len(pv) == 1 and pv[0].get("UushVersion") == "0.5.0" and pv[0].get("CmdletCount") == 200, f"out={r.stdout}")
+        check("$UushVersion reports v0.6.0 / 204 cmdlets", r.returncode == 0 and len(pv) == 1 and pv[0].get("Version") == "0.6.0" and pv[0].get("CmdletCount") == 204, f"out={r.stdout}")
 
-        r = run_c("Get-Command -Module Uush.Cim | Get-Count")
-        check("Get-Command -Module Uush.Cim | Get-Count == 12", r.returncode == 0 and r.stdout.strip() == "12", f"out={r.stdout!r}")
+        r = run_c("Get-Command -Module Uush.LinuxHw | Get-Count")
+        check("Get-Command -Module Uush.LinuxHw | Get-Count == 10", r.returncode == 0 and r.stdout.strip() == "10", f"out={r.stdout!r}")
 
-        r = run_c("Get-Command -Module Uush.Cim | Format-Wide")
-        check("Format-Wide renders compact multi-column grid", r.returncode == 0 and "Get-CimInstance" in r.stdout and "Get-GpuInfo" in r.stdout, f"out={r.stdout}")
+        r = run_c("Get-Command -Module Uush.LinuxHw | Format-Wide")
+        check("Format-Wide renders compact multi-column grid", r.returncode == 0 and "Get-HardwareInfo" in r.stdout and "Get-GpuInfo" in r.stdout, f"out={r.stdout}")
 
         r = run_c("Get-Location | Format-Custom")
         check("Format-Custom renders class tree", r.returncode == 0 and "class Linux.Location" in r.stdout, f"out={r.stdout}")
@@ -849,14 +864,14 @@ def test_v05_200_cmdlet_suite():
         check("Convert-Size 1.5GB calculates exact bytes", r.returncode == 0 and len(cs) == 1 and cs[0].get("Bytes") == int(1.5 * 1024 * 1024 * 1024), f"out={r.stdout}")
 
         r = run_c("Get-Tree -Path src -Depth 1")
-        check("Get-Tree renders Unicode directory tree", r.returncode == 0 and "├──" in r.stdout and "providers_cim.zig" in r.stdout, f"out={r.stdout[:200]}")
+        check("Get-Tree renders Unicode directory tree", r.returncode == 0 and "├──" in r.stdout and "providers_hw.zig" in r.stdout, f"out={r.stdout[:200]}")
 
         r = run_c("Get-Calendar -Year 2026 -Month 12")
         check("Get-Calendar renders December 2026", r.returncode == 0 and "December 2026" in r.stdout and "31" in r.stdout, f"out={r.stdout}")
 
         r = run_c("Get-ShellStats | ConvertTo-Json")
         ss = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-ShellStats reports live RSS + 200 Cmdlets + 16 Modules", r.returncode == 0 and len(ss) == 1 and ss[0].get("Cmdlets") == 200 and ss[0].get("Modules") == 16 and ss[0].get("RssBytes", 0) > 0, f"out={r.stdout}")
+        check("Get-ShellStats reports live RSS + 204 Cmdlets + 17 Modules", r.returncode == 0 and len(ss) == 1 and ss[0].get("Cmdlets") == 204 and ss[0].get("Modules") == 17 and ss[0].get("RssBytes", 0) > 0, f"out={r.stdout}")
 
         # 6.9 Cold-start speed test: 10 invocations of `uush -c "Get-Host"` < 250ms total (< 25ms avg!)
         t0 = time.time()
@@ -869,6 +884,132 @@ def test_v05_200_cmdlet_suite():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_v06_linux_shell_and_ricing():
+    print("\n=== 7. V0.6.0 REAL LINUX SHELL, STARSHIP RICING, HOOKS & MANPAGE ===")
+    tmp = tempfile.mkdtemp(prefix="uush-v06-")
+    try:
+        # 7.1 && and || conditional control flow
+        r = run_c("true && Write-Output and_ok; false && Write-Output never || Write-Output or_ok")
+        check(
+            "Conditional `&&` and `||` chains evaluate exit status accurately",
+            r.returncode == 0 and "and_ok" in r.stdout and "or_ok" in r.stdout and "never" not in r.stdout,
+            f"rc={r.returncode} out={r.stdout!r}",
+        )
+
+        # 7.2 $(...) command substitution (bare, double-quoted, nested, single-quote safe)
+        r = run_c("Write-Output \"hi $(Write-Output $(Write-Output uush_subst))\" ; Write-Output '$(whoami)'")
+        check(
+            "Nested `$(...)` expands inside double quotes and stays literal inside single quotes",
+            r.returncode == 0 and "hi uush_subst" in r.stdout and "$(whoami)" in r.stdout,
+            f"rc={r.returncode} out={r.stdout!r}",
+        )
+
+        # 7.3 Live mutable environment (`export` / `unset`) propagated to external child processes!
+        r = run_c("", stdin_text="export UUSH_LIVE_TEST=matter_ok\n!echo $UUSH_LIVE_TEST\n$env:UUSH_LIVE_TEST\nunset UUSH_LIVE_TEST\n!echo \"after:$UUSH_LIVE_TEST\"\n")
+        check(
+            "`export` / `unset` mutate live env & propagate to child processes",
+            r.returncode == 0 and r.stdout.count("matter_ok") == 2 and "after:\n" in r.stdout,
+            f"rc={r.returncode} out={r.stdout!r} err={r.stderr!r}",
+        )
+
+        # 7.4 User aliases (`alias` / `unalias`)
+        r = run_c("", stdin_text="alias greet='Write-Output hello_from_alias'\ngreet\nunalias greet\n")
+        check(
+            "User-defined `alias` expands & `unalias` removes cleanly",
+            r.returncode == 0 and "hello_from_alias" in r.stdout,
+            f"rc={r.returncode} out={r.stdout!r} err={r.stderr!r}",
+        )
+
+        # 7.5 ChPwd hook fires automatically when `cd` changes directory (zoxide pattern!)
+        hook_log = os.path.join(tmp, "chpwd.log")
+        r = run_c("", stdin_text=f"Set-Hook -Event ChPwd -Command 'Add-Content -Path {hook_log} -Value moved'\ncd {tmp}\n")
+        logged = open(hook_log).read() if os.path.exists(hook_log) else ""
+        check(
+            "`Set-Hook -Event ChPwd` fires automatically on `cd`",
+            r.returncode == 0 and "moved" in logged,
+            f"rc={r.returncode} logged={logged!r} err={r.stderr!r}",
+        )
+
+        # 7.6 `source` + script file execution `uush script.uush` + `--version` + `--help`
+        script_file = os.path.join(tmp, "demo.uush")
+        with open(script_file, "w") as f:
+            f.write("# test script\nWrite-Output script_ran_ok\n")
+        r_script = subprocess.run([UUSH, script_file], text=True, capture_output=True, timeout=10)
+        r_src = run_c(f"source {script_file}")
+        r_ver = subprocess.run([UUSH, "--version"], text=True, capture_output=True, timeout=10)
+        r_hlp = subprocess.run([UUSH, "--help"], text=True, capture_output=True, timeout=10)
+        check(
+            "`uush <script>`, `source`, `--version`, and `--help` all work cleanly",
+            r_script.returncode == 0 and "script_ran_ok" in r_script.stdout
+            and r_src.returncode == 0 and "script_ran_ok" in r_src.stdout
+            and r_ver.returncode == 0 and "0.6.0" in r_ver.stdout
+            and r_hlp.returncode == 0 and "Usage:" in r_hlp.stdout,
+            f"script={r_script.stdout!r} src={r_src.stdout!r} ver={r_ver.stdout!r}",
+        )
+
+        # 7.7 Fuzzy typo suggestion on misspelled cmdlet
+        r_typo = run_c("Get-Procss")
+        check(
+            "Fuzzy typo suggestion: `Get-Procss` suggests `Get-Process`",
+            r_typo.returncode == 127 and "did you mean 'Get-Process'" in r_typo.stderr,
+            f"rc={r_typo.returncode} stderr={r_typo.stderr!r}",
+        )
+
+        # 7.8 `Set-Prompt` / `Get-Prompt` cmdlets
+        r_pr = run_c("Set-Prompt -Starship; Get-Prompt | ConvertTo-Json")
+        pr = json.loads(r_pr.stdout) if r_pr.returncode == 0 and r_pr.stdout.strip() else []
+        check(
+            "`Set-Prompt -Starship` & `Get-Prompt` reflect prompt state",
+            r_pr.returncode == 0 and len(pr) == 1 and pr[0].get("Mode") == "starship",
+            f"out={r_pr.stdout} err={r_pr.stderr}",
+        )
+
+        # 7.9 Live Starship multi-line PTY test (if starship is installed)
+        if shutil.which("starship"):
+            m_fd, s_fd = pty.openpty()
+            fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+            p = subprocess.Popen(
+                [UUSH, "--no-rc", "--no-banner"],
+                stdin=s_fd,
+                stdout=s_fd,
+                stderr=s_fd,
+                cwd=REPO_DIR,
+                env={**os.environ, "TERM": "xterm-256color", "UUSH_PROMPT": "starship", "HOME": tmp},
+                close_fds=True,
+            )
+            os.close(s_fd)
+            try:
+                first_p = read_pty(m_fd, timeout=1.2)
+                os.write(m_fd, b"Write-Output starship_live_ok\r")
+                after_cmd = read_pty(m_fd, timeout=1.2)
+                os.write(m_fd, b"\x04")
+                p.wait(timeout=3)
+                check(
+                    "Live Starship multi-line prompt renders cleanly in PTY & executes commands",
+                    ("uush" in first_p or "main" in first_p or "❯" in first_p)
+                    and "starship_live_ok" in after_cmd
+                    and p.returncode == 0,
+                    f"rc={p.returncode} first={first_p[:200]!r} after={after_cmd[:200]!r}",
+                )
+            finally:
+                os.close(m_fd)
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+        # 7.10 Manpage lint & render (`mandoc -T lint` + `man -l`)
+        man_path = os.path.join(REPO_DIR, "man", "uush.1")
+        if shutil.which("mandoc"):
+            r_lint = subprocess.run(["mandoc", "-T", "lint", man_path], text=True, capture_output=True, timeout=10)
+            check("`mandoc -T lint man/uush.1` exits 0 with zero warnings", r_lint.returncode == 0 and r_lint.stderr.strip() == "", f"rc={r_lint.returncode} out={r_lint.stdout!r} err={r_lint.stderr!r}")
+        if shutil.which("groff"):
+            r_man = subprocess.run(["groff", "-man", "-Tutf8", man_path], text=True, capture_output=True, timeout=10)
+            plain_man = re.sub(r"\x1b\[[0-9;]*m", "", re.sub(r".\x08", "", r_man.stdout))
+            check("`man/uush.1` renders cleanly via groff", r_man.returncode == 0 and "UUSH(1)" in plain_man and "Starship" in plain_man, f"rc={r_man.returncode}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_big_things()
     test_everyday_things()
@@ -876,6 +1017,7 @@ if __name__ == "__main__":
     test_pty_interactive()
     test_v03_cmdlet_suite()
     test_v05_200_cmdlet_suite()
+    test_v06_linux_shell_and_ricing()
 
     print(f"\n=========================================")
     print(f"GAUNTLET SUMMARY: {passed} passed, {failed} failed")

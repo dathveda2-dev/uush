@@ -136,6 +136,7 @@ pub const CompletionSource = struct {
     cmdlet_lists: []const []const CmdletInfo = &.{},
     type_infos: []const *const TypeInfo = &.{},
     session_vars: []const []const u8 = &.{},
+    user_aliases: []const []const u8 = &.{},
     environ: *const std.process.Environ.Map,
 };
 
@@ -155,7 +156,7 @@ const builtin_vars = [_][]const u8{
     "$LASTEXITCODE",
     "$PWD",
     "$HOME",
-    "$PSVersionTable",
+    "$UushVersion",
 };
 
 /// Context-aware tab completion supporting:
@@ -271,7 +272,7 @@ pub fn complete(
         };
     }
 
-    // Rule (a): Command position (cmdlets -> aliases -> $PATH executables)
+    // Rule (a): Command position (cmdlets -> aliases -> user aliases -> $PATH executables)
     if (ctx.is_cmd_pos) {
         for (src.cmdlet_lists) |list| {
             for (list) |cmd| {
@@ -289,6 +290,12 @@ pub fn complete(
                         try appendUniqueIgnoreCase(allocator, &results, cand);
                     }
                 }
+            }
+        }
+        for (src.user_aliases) |ua| {
+            if (startsWithIgnoreCase(ua, prefix)) {
+                const cand = try allocator.dupe(u8, ua);
+                try appendUniqueIgnoreCase(allocator, &results, cand);
             }
         }
         if (prefix.len > 0 or results.items.len == 0) {
@@ -320,47 +327,9 @@ pub fn complete(
         };
     }
 
-    // Rule (b.2): CIM class name completion for Get-CimInstance / Get-CimClass
+    // Rule (b.2): Cmdlet name completion for Get-Help / help
     {
         const cmd_name = firstToken(ctx.stage_before_word);
-        if (std.ascii.eqlIgnoreCase(cmd_name, "Get-CimInstance") or
-            std.ascii.eqlIgnoreCase(cmd_name, "gcim") or
-            std.ascii.eqlIgnoreCase(cmd_name, "gwmi") or
-            std.ascii.eqlIgnoreCase(cmd_name, "Get-WmiObject") or
-            std.ascii.eqlIgnoreCase(cmd_name, "Get-CimClass") or
-            std.ascii.eqlIgnoreCase(cmd_name, "gcls"))
-        {
-            const cim_classes = [_][]const u8{
-                "Win32_OperatingSystem",
-                "Win32_ComputerSystem",
-                "Win32_Processor",
-                "Win32_PhysicalMemory",
-                "Win32_BIOS",
-                "Win32_BaseBoard",
-                "Win32_VideoController",
-                "Win32_LogicalDisk",
-                "Win32_DiskDrive",
-                "Win32_NetworkAdapter",
-                "Win32_Service",
-                "Win32_Battery",
-                "Win32_UserAccount",
-                "Linux_KernelModule",
-            };
-            for (cim_classes) |cls| {
-                if (startsWithIgnoreCase(cls, prefix)) {
-                    const cand = try allocator.dupe(u8, cls);
-                    try appendUniqueIgnoreCase(allocator, &results, cand);
-                }
-            }
-            if (results.items.len > 0) {
-                return .{
-                    .replace_start = word_start,
-                    .replace_end = clamped_cursor,
-                    .candidates = try results.toOwnedSlice(allocator),
-                };
-            }
-        }
-        // Rule (b.3): Cmdlet name completion for Get-Help / help
         if (std.ascii.eqlIgnoreCase(cmd_name, "Get-Help") or std.ascii.eqlIgnoreCase(cmd_name, "help")) {
             for (src.cmdlet_lists) |list| {
                 for (list) |cmd| {
@@ -833,11 +802,27 @@ fn containsSubstringIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 // =============================================================================
 
 /// Counts visible terminal columns in `text`, skipping ANSI CSI escape sequences
-/// (e.g. `\x1b[38;5;141m`, `\x1b[0m`) and decoding UTF-8 codepoints.
+/// (e.g. `\x1b[38;5;141m`, `\x1b[0m`) and OSC escape sequences
+/// (e.g. `\x1b]8;;https://...\x07`, `\x1b]133;A\x07`, ST `\x1b\\`), and decoding UTF-8 codepoints.
 pub fn visualWidth(text: []const u8) usize {
     var width: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
+        // Skip ANSI OSC escape sequence: ESC ] ... (BEL | ESC \)
+        if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == ']') {
+            i += 2;
+            while (i < text.len) : (i += 1) {
+                if (text[i] == 0x07) {
+                    i += 1;
+                    break;
+                }
+                if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == '\\') {
+                    i += 2;
+                    break;
+                }
+            }
+            continue;
+        }
         // Skip ANSI CSI escape sequence: ESC [ <params/intermediates> <final 0x40..0x7E>
         if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == '[') {
             i += 2;
@@ -902,7 +887,7 @@ fn codepointWidth(cp: u21) usize {
 /// - `-Params`: cyan
 /// - `'...'` / `"..."` strings: green
 /// - `$vars` / `$_`: yellow
-/// - operators (`|`, `;`, `>`, `>>`): magenta
+/// - operators (`|`, `||`, `&&`, `;`, `>`, `>>`, `$(`, `)`): magenta
 pub fn writeHighlighted(
     writer: *Io.Writer,
     line: []const u8,
@@ -962,7 +947,7 @@ pub fn writeHighlighted(
             continue;
         }
 
-        // Operators: >>, >, |, ;
+        // Operators: >>, >, ||, |, &&, ;, $(, )
         if (ch == '>') {
             if (i + 1 < line.len and line[i + 1] == '>') {
                 try writeColored(writer, SyntaxAnsi.operator, line[i .. i + 2]);
@@ -974,15 +959,50 @@ pub fn writeHighlighted(
             at_cmd_pos = false;
             continue;
         }
-        if (ch == '|' or ch == ';') {
+        if (ch == '|') {
+            if (i + 1 < line.len and line[i + 1] == '|') {
+                try writeColored(writer, SyntaxAnsi.operator, line[i .. i + 2]);
+                i += 2;
+            } else {
+                try writeColored(writer, SyntaxAnsi.operator, line[i .. i + 1]);
+                i += 1;
+            }
+            at_cmd_pos = true;
+            continue;
+        }
+        if (ch == '&') {
+            if (i + 1 < line.len and line[i + 1] == '&') {
+                try writeColored(writer, SyntaxAnsi.operator, line[i .. i + 2]);
+                i += 2;
+                at_cmd_pos = true;
+            } else {
+                try writer.writeByte('&');
+                i += 1;
+                at_cmd_pos = false;
+            }
+            continue;
+        }
+        if (ch == ';') {
             try writeColored(writer, SyntaxAnsi.operator, line[i .. i + 1]);
             i += 1;
             at_cmd_pos = true;
             continue;
         }
+        if (ch == '$' and i + 1 < line.len and line[i + 1] == '(') {
+            try writeColored(writer, SyntaxAnsi.operator, line[i .. i + 2]);
+            i += 2;
+            at_cmd_pos = true;
+            continue;
+        }
+        if (ch == ')') {
+            try writeColored(writer, SyntaxAnsi.operator, line[i .. i + 1]);
+            i += 1;
+            at_cmd_pos = false;
+            continue;
+        }
 
         // Delimiters
-        if (ch == '{' or ch == '}' or ch == '(' or ch == ')') {
+        if (ch == '{' or ch == '}' or ch == '(') {
             try writer.writeByte(ch);
             i += 1;
             at_cmd_pos = false;
@@ -1030,7 +1050,7 @@ fn writeColored(writer: *Io.Writer, color: []const u8, text: []const u8) !void {
 
 fn isHighlightDelim(ch: u8) bool {
     return std.ascii.isWhitespace(ch) or
-        ch == '|' or ch == ';' or ch == '>' or
+        ch == '|' or ch == '&' or ch == ';' or ch == '>' or
         ch == '\'' or ch == '"' or
         ch == '{' or ch == '}' or ch == '(' or ch == ')';
 }
@@ -1038,6 +1058,30 @@ fn isHighlightDelim(ch: u8) bool {
 // =============================================================================
 // 5. Upgraded Raw-Mode Line Editor
 // =============================================================================
+
+pub const SplitPrompt = struct {
+    prefix: []const u8, // everything up to & including the last '\n' (empty if single-line)
+    active: []const u8, // the final editable prompt line (after last '\n')
+};
+
+pub fn splitMultilinePrompt(prompt_text: []const u8) SplitPrompt {
+    if (std.mem.lastIndexOfScalar(u8, prompt_text, '\n')) |idx| {
+        return .{
+            .prefix = prompt_text[0 .. idx + 1],
+            .active = prompt_text[idx + 1 ..],
+        };
+    }
+    return .{
+        .prefix = "",
+        .active = prompt_text,
+    };
+}
+
+pub const ReadLineOpts = struct {
+    use_color: bool = true,
+    rprompt: ?[]const u8 = null,
+    emit_osc133: bool = false,
+};
 
 pub const InteractiveEditor = struct {
     allocator: std.mem.Allocator,
@@ -1083,7 +1127,8 @@ pub const InteractiveEditor = struct {
     }
 
     /// Reads one line in raw terminal mode with:
-    /// - Prompt protection and ANSI/UTF-8 safe cursor positioning
+    /// - Prompt protection and ANSI/OSC/UTF-8 safe cursor positioning
+    /// - Multi-line prompt support (Starship / Oh-My-Posh / custom prompts)
     /// - Live syntax highlighting
     /// - Up/Down history & Ctrl+R interactive reverse search
     /// - Left/Right (UTF-8 aware), Home/End/Delete, Ctrl+A/E/K/U/W/L/C/D
@@ -1095,6 +1140,16 @@ pub const InteractiveEditor = struct {
         stdout: *Io.Writer,
         src: CompletionSource,
         use_color: bool,
+    ) !?[]u8 {
+        return self.readLineEx(prompt_text, stdout, src, .{ .use_color = use_color });
+    }
+
+    pub fn readLineEx(
+        self: *InteractiveEditor,
+        prompt_text: []const u8,
+        stdout: *Io.Writer,
+        src: CompletionSource,
+        opts: ReadLineOpts,
     ) !?[]u8 {
         const stdin_fd = posix.STDIN_FILENO;
         const orig = posix.tcgetattr(stdin_fd) catch return null;
@@ -1111,6 +1166,16 @@ pub const InteractiveEditor = struct {
         raw.cc[@intFromEnum(posix.V.MIN)] = 1;
         raw.cc[@intFromEnum(posix.V.TIME)] = 0;
 
+        const split = splitMultilinePrompt(prompt_text);
+
+        // Write multi-line prefix ONCE before switching to raw mode so terminal
+        // ONLCR translates '\n' naturally and upper prompt lines are never corrupted.
+        if (split.prefix.len > 0) {
+            if (opts.emit_osc133) try stdout.writeAll("\x1b]133;A\x07");
+            try stdout.writeAll(split.prefix);
+            try stdout.flush();
+        }
+
         posix.tcsetattr(stdin_fd, .FLUSH, raw) catch return null;
         defer posix.tcsetattr(stdin_fd, .FLUSH, orig) catch {};
 
@@ -1121,7 +1186,17 @@ pub const InteractiveEditor = struct {
         var saved_current: ?[]u8 = null;
         defer if (saved_current) |s| self.allocator.free(s);
 
-        try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+        try redraw(
+            stdout,
+            split.active,
+            buf.items,
+            cursor,
+            src.cmdlet_lists,
+            opts.use_color,
+            opts.rprompt,
+            opts.emit_osc133 and split.prefix.len == 0,
+            opts.emit_osc133,
+        );
 
         while (true) {
             const b = readByte(stdin_fd) orelse {
@@ -1134,16 +1209,31 @@ pub const InteractiveEditor = struct {
             switch (b) {
                 '\r', '\n' => {
                     try stdout.writeAll("\r\n");
+                    if (opts.emit_osc133) try stdout.writeAll("\x1b]133;C\x07");
                     try stdout.flush();
                     return try buf.toOwnedSlice(self.allocator);
                 },
                 3 => { // Ctrl+C: cancel current line, stay in shell
                     try stdout.writeAll("^C\r\n");
+                    if (split.prefix.len > 0) {
+                        if (opts.emit_osc133) try stdout.writeAll("\x1b]133;A\x07");
+                        try writePrefixRaw(stdout, split.prefix);
+                    }
                     try stdout.flush();
                     buf.clearRetainingCapacity();
                     cursor = 0;
                     hist_idx = self.history.len();
-                    try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                    try redraw(
+                        stdout,
+                        split.active,
+                        buf.items,
+                        cursor,
+                        src.cmdlet_lists,
+                        opts.use_color,
+                        opts.rprompt,
+                        opts.emit_osc133 and split.prefix.len == 0,
+                        opts.emit_osc133,
+                    );
                 },
                 4 => { // Ctrl+D: EOF on empty line, else delete UTF-8 char under cursor
                     if (buf.items.len == 0) {
@@ -1154,39 +1244,54 @@ pub const InteractiveEditor = struct {
                     }
                     if (cursor < buf.items.len) {
                         deleteCharAt(&buf, cursor);
-                        try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                        try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                     }
                 },
                 1 => { // Ctrl+A: start of line
                     cursor = 0;
-                    try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 5 => { // Ctrl+E: end of line
                     cursor = buf.items.len;
-                    try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 11 => { // Ctrl+K: kill to end of line
                     buf.shrinkRetainingCapacity(cursor);
-                    try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 12 => { // Ctrl+L: clear screen
                     try stdout.writeAll("\x1b[2J\x1b[H");
-                    try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                    if (split.prefix.len > 0) {
+                        if (opts.emit_osc133) try stdout.writeAll("\x1b]133;A\x07");
+                        try writePrefixRaw(stdout, split.prefix);
+                    }
+                    try redraw(
+                        stdout,
+                        split.active,
+                        buf.items,
+                        cursor,
+                        src.cmdlet_lists,
+                        opts.use_color,
+                        opts.rprompt,
+                        opts.emit_osc133 and split.prefix.len == 0,
+                        opts.emit_osc133,
+                    );
                 },
                 18 => { // Ctrl+R: interactive reverse-search
-                    const accepted = try self.runReverseSearch(stdin_fd, &buf, &cursor, prompt_text, stdout, src.cmdlet_lists, use_color);
+                    const accepted = try self.runReverseSearch(stdin_fd, &buf, &cursor, split.active, stdout, src.cmdlet_lists, opts.use_color);
                     if (accepted) {
                         try stdout.writeAll("\r\n");
+                        if (opts.emit_osc133) try stdout.writeAll("\x1b]133;C\x07");
                         try stdout.flush();
                         return try buf.toOwnedSlice(self.allocator);
                     }
                     hist_idx = self.history.len();
-                    try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 21 => { // Ctrl+U: kill whole line
                     buf.clearRetainingCapacity();
                     cursor = 0;
-                    try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 23 => { // Ctrl+W: delete previous word
                     while (cursor > 0 and std.ascii.isWhitespace(buf.items[cursor - 1])) {
@@ -1197,16 +1302,16 @@ pub const InteractiveEditor = struct {
                         cursor = prevCharBoundary(buf.items, cursor);
                         deleteCharAt(&buf, cursor);
                     }
-                    try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 9 => { // Tab: context-aware completion
-                    try self.handleTab(&buf, &cursor, prompt_text, stdout, src, use_color);
+                    try self.handleTab(&buf, &cursor, split.active, stdout, src, opts.use_color, opts.rprompt);
                 },
                 127, 8 => { // Backspace (never deletes into prompt)
                     if (cursor > 0) {
                         cursor = prevCharBoundary(buf.items, cursor);
                         deleteCharAt(&buf, cursor);
-                        try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                        try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                     }
                 },
                 27 => { // Escape sequence
@@ -1225,7 +1330,7 @@ pub const InteractiveEditor = struct {
                                 buf.clearRetainingCapacity();
                                 try buf.appendSlice(self.allocator, self.history.get(hist_idx));
                                 cursor = buf.items.len;
-                                try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         'B' => { // Down arrow
@@ -1238,48 +1343,48 @@ pub const InteractiveEditor = struct {
                                     try buf.appendSlice(self.allocator, self.history.get(hist_idx));
                                 }
                                 cursor = buf.items.len;
-                                try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         'C' => { // Right arrow
                             if (cursor < buf.items.len) {
                                 cursor = nextCharBoundary(buf.items, cursor);
-                                try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         'D' => { // Left arrow
                             if (cursor > 0) {
                                 cursor = prevCharBoundary(buf.items, cursor);
-                                try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         'H' => { // Home
                             cursor = 0;
-                            try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                            try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                         },
                         'F' => { // End
                             cursor = buf.items.len;
-                            try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                            try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                         },
                         '3' => { // Delete (`ESC [ 3 ~`)
                             const b3 = readByte(stdin_fd) orelse continue;
                             if (b3 == '~' and cursor < buf.items.len) {
                                 deleteCharAt(&buf, cursor);
-                                try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         '1' => { // Home (`ESC [ 1 ~`)
                             const b3 = readByte(stdin_fd) orelse continue;
                             if (b3 == '~') {
                                 cursor = 0;
-                                try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         '4' => { // End (`ESC [ 4 ~`)
                             const b3 = readByte(stdin_fd) orelse continue;
                             if (b3 == '~') {
                                 cursor = buf.items.len;
-                                try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         else => {},
@@ -1289,7 +1394,7 @@ pub const InteractiveEditor = struct {
                     if (b >= 32 and b < 127) {
                         try buf.insert(self.allocator, cursor, b);
                         cursor += 1;
-                        try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                        try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                     } else if (b >= 0xC0) {
                         // UTF-8 multi-byte sequence
                         const seq_len = std.unicode.utf8ByteSequenceLength(b) catch continue;
@@ -1306,7 +1411,7 @@ pub const InteractiveEditor = struct {
                         if (ok) {
                             try buf.insertSlice(self.allocator, cursor, utf8_buf[0..seq_len]);
                             cursor += seq_len;
-                            try redraw(stdout, prompt_text, buf.items, cursor, src.cmdlet_lists, use_color);
+                            try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                         }
                     }
                 },
@@ -1411,10 +1516,11 @@ pub const InteractiveEditor = struct {
         self: *InteractiveEditor,
         buf: *std.ArrayList(u8),
         cursor: *usize,
-        prompt_text: []const u8,
+        active_prompt: []const u8,
         stdout: *Io.Writer,
         src: CompletionSource,
         use_color: bool,
+        rprompt: ?[]const u8,
     ) !void {
         const comp = try complete(self.allocator, self.io, src, buf.items, cursor.*);
         defer comp.deinit(self.allocator);
@@ -1430,7 +1536,7 @@ pub const InteractiveEditor = struct {
                 try buf.insert(self.allocator, cursor.*, ' ');
                 cursor.* += 1;
             }
-            try redraw(stdout, prompt_text, buf.items, cursor.*, src.cmdlet_lists, use_color);
+            try redraw(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt, false, false);
             return;
         }
 
@@ -1447,7 +1553,7 @@ pub const InteractiveEditor = struct {
         }
         if (use_color) try stdout.writeAll(SyntaxAnsi.reset);
         try stdout.writeAll("\r\n");
-        try redraw(stdout, prompt_text, buf.items, cursor.*, src.cmdlet_lists, use_color);
+        try redraw(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt, false, false);
     }
 };
 
@@ -1458,6 +1564,30 @@ fn readByte(fd: posix.fd_t) ?u8 {
     return b[0];
 }
 
+fn writePrefixRaw(writer: *Io.Writer, prefix: []const u8) !void {
+    var i: usize = 0;
+    while (i < prefix.len) : (i += 1) {
+        if (prefix[i] == '\n') {
+            if (i == 0 or prefix[i - 1] != '\r') {
+                try writer.writeByte('\r');
+            }
+            try writer.writeByte('\n');
+        } else {
+            try writer.writeByte(prefix[i]);
+        }
+    }
+}
+
+fn writeSpaces(writer: *Io.Writer, count: usize) !void {
+    const blanks = "                                                                ";
+    var rem = count;
+    while (rem > 0) {
+        const chunk = @min(rem, blanks.len);
+        try writer.writeAll(blanks[0..chunk]);
+        rem -= chunk;
+    }
+}
+
 fn redraw(
     stdout: *Io.Writer,
     prompt_text: []const u8,
@@ -1465,15 +1595,46 @@ fn redraw(
     cursor: usize,
     cmdlet_lists: []const []const CmdletInfo,
     use_color: bool,
+    rprompt: ?[]const u8,
+    emit_osc133_a: bool,
+    emit_osc133_b: bool,
 ) !void {
     try stdout.writeAll("\r\x1b[2K");
+    if (emit_osc133_a) try stdout.writeAll("\x1b]133;A\x07");
     try stdout.writeAll(prompt_text);
+    if (emit_osc133_b) try stdout.writeAll("\x1b]133;B\x07");
     try writeHighlighted(stdout, line, cmdlet_lists, use_color);
 
-    const target_col = visualWidth(prompt_text) + visualWidth(line[0..cursor]);
-    const end_col = visualWidth(prompt_text) + visualWidth(line);
-    if (end_col > target_col) {
-        try stdout.print("\x1b[{d}D", .{end_col - target_col});
+    const prompt_w = visualWidth(prompt_text);
+    const line_w = visualWidth(line);
+    const target_col = prompt_w + visualWidth(line[0..cursor]);
+
+    var drew_rprompt = false;
+    if (rprompt) |rp| {
+        const rp_w = visualWidth(rp);
+        if (rp_w > 0) {
+            if (format.getTerminalCols()) |term_cols| {
+                if (prompt_w + line_w + 2 + rp_w <= term_cols) {
+                    const gap = term_cols - (prompt_w + line_w + rp_w);
+                    try writeSpaces(stdout, gap);
+                    try stdout.writeAll(rp);
+                    drew_rprompt = true;
+                }
+            }
+        }
+    }
+
+    if (drew_rprompt) {
+        // Move back via CR + CUF so deferred wrap at the last column never skews cursor math.
+        try stdout.writeByte('\r');
+        if (target_col > 0) {
+            try stdout.print("\x1b[{d}C", .{target_col});
+        }
+    } else {
+        const end_col = prompt_w + line_w;
+        if (end_col > target_col) {
+            try stdout.print("\x1b[{d}D", .{end_col - target_col});
+        }
     }
     try stdout.flush();
 }
@@ -1890,4 +2051,107 @@ test "complete cmdlets, aliases, params, properties, env vars, session vars, and
         try std.testing.expectEqual(@as(usize, 1), res.candidates.len);
         try std.testing.expectEqualStrings(expected, res.candidates[0]);
     }
+}
+
+test "splitMultilinePrompt handles single-line, 2-line Starship, and 3-line prompts" {
+    const s1 = splitMultilinePrompt("uush> ");
+    try std.testing.expectEqualStrings("", s1.prefix);
+    try std.testing.expectEqualStrings("uush> ", s1.active);
+
+    const s2 = splitMultilinePrompt("\n~/proj on main\n❯ ");
+    try std.testing.expectEqualStrings("\n~/proj on main\n", s2.prefix);
+    try std.testing.expectEqualStrings("❯ ", s2.active);
+
+    const s3 = splitMultilinePrompt("top\nmid\nbot> ");
+    try std.testing.expectEqualStrings("top\nmid\n", s3.prefix);
+    try std.testing.expectEqualStrings("bot> ", s3.active);
+
+    const s4 = splitMultilinePrompt("line1\n");
+    try std.testing.expectEqualStrings("line1\n", s4.prefix);
+    try std.testing.expectEqualStrings("", s4.active);
+
+    const s5 = splitMultilinePrompt("");
+    try std.testing.expectEqualStrings("", s5.prefix);
+    try std.testing.expectEqualStrings("", s5.active);
+}
+
+test "visualWidth skips both CSI and OSC escape sequences" {
+    // OSC 8 hyperlink with BEL terminator
+    try std.testing.expectEqual(@as(usize, 4), visualWidth("\x1b]8;;https://example.com\x07text\x1b]8;;\x07"));
+    // OSC 8 hyperlink with ST (ESC \) terminator
+    try std.testing.expectEqual(@as(usize, 4), visualWidth("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"));
+    // OSC 133 semantic prompt markers + CSI colors
+    try std.testing.expectEqual(@as(usize, 2), visualWidth("\x1b]133;A\x07\x1b[1;32m>\x1b[0m \x1b]133;B\x07"));
+    // Mixed Starship-like active line with CSI + OSC-8 + OSC-133 ("uush > ok" = 9 cols)
+    try std.testing.expectEqual(
+        @as(usize, 9),
+        visualWidth("\x1b]133;A\x07\x1b[38;5;141m\x1b]8;;file:///tmp\x07uush\x1b]8;;\x07\x1b[0m > ok\x1b]133;B\x07"),
+    );
+}
+
+test "complete matches user_aliases in command position" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("PATH", "");
+
+    const cmd_lists = [_][]const CmdletInfo{&test_cmdlets};
+    const user_aliases = [_][]const u8{ "ll", "gs", "gco", "gps" };
+
+    const src: CompletionSource = .{
+        .cmdlet_lists = &cmd_lists,
+        .user_aliases = &user_aliases,
+        .environ = &env_map,
+    };
+
+    // Unique user alias match
+    {
+        const line = "gs";
+        const res = try complete(alloc, io, src, line, line.len);
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), res.candidates.len);
+        try std.testing.expectEqualStrings("gs", res.candidates[0]);
+    }
+
+    // Shared prefix: cmdlet full names, cmdlet aliases (deduped), then user aliases
+    {
+        const line = "g";
+        const res = try complete(alloc, io, src, line, line.len);
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 5), res.candidates.len);
+        try std.testing.expectEqualStrings("Get-Process", res.candidates[0]);
+        try std.testing.expectEqualStrings("Get-ChildItem", res.candidates[1]);
+        try std.testing.expectEqualStrings("gps", res.candidates[2]);
+        try std.testing.expectEqualStrings("gs", res.candidates[3]);
+        try std.testing.expectEqualStrings("gco", res.candidates[4]);
+    }
+
+    // User alias after pipe
+    {
+        const line = "Get-Process | l";
+        const res = try complete(alloc, io, src, line, line.len);
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), res.candidates.len);
+        try std.testing.expectEqualStrings("ls", res.candidates[0]);
+        try std.testing.expectEqualStrings("ll", res.candidates[1]);
+    }
+}
+
+test "renderHighlighted highlights &&, ||, $(, ) as operators" {
+    const alloc = std.testing.allocator;
+    const lists = [_][]const CmdletInfo{&test_cmdlets};
+    const line = "echo $(Get-Process) && ls || echo fallback";
+
+    const highlighted = try renderHighlighted(alloc, line, &lists, true);
+    defer alloc.free(highlighted);
+
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, SyntaxAnsi.operator ++ "$(" ++ SyntaxAnsi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, SyntaxAnsi.operator ++ ")" ++ SyntaxAnsi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, SyntaxAnsi.operator ++ "&&" ++ SyntaxAnsi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, SyntaxAnsi.operator ++ "||" ++ SyntaxAnsi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, SyntaxAnsi.cmdlet ++ "Get-Process" ++ SyntaxAnsi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, highlighted, SyntaxAnsi.cmdlet ++ "ls" ++ SyntaxAnsi.reset) != null);
+    try std.testing.expectEqual(visualWidth(line), visualWidth(highlighted));
 }

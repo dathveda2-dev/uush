@@ -8,7 +8,6 @@ const parser = @import("parser.zig");
 const format = @import("format.zig");
 const lang = @import("lang.zig");
 const ux = @import("ux.zig");
-const providers_sys = @import("providers_sys.zig");
 
 const Value = types.Value;
 const Field = types.Field;
@@ -30,27 +29,13 @@ pub const verb_info_type: TypeInfo = .{
     },
 };
 
-pub const ps_drive_type: TypeInfo = .{
-    .id = .ps_drive,
-    .name = "Uush.PSDrive",
-    .summary = "Virtual PowerShell provider drive or mounted Linux filesystem.",
-    .default_props = &.{ "Name", "Provider", "Root", "UsedBytes", "FreeBytes" },
-    .properties = &.{
-        .{ .name = "Name", .type_name = "String", .doc = "Drive name" },
-        .{ .name = "Provider", .type_name = "String", .doc = "Backing provider (Environment, Variable, Alias, FileSystem)" },
-        .{ .name = "Root", .type_name = "String", .doc = "Root path or namespace URI" },
-        .{ .name = "UsedBytes", .type_name = "UInt64", .doc = "Used bytes (0 for virtual drives)" },
-        .{ .name = "FreeBytes", .type_name = "UInt64", .doc = "Available free bytes (0 for virtual drives)" },
-    },
-};
-
 pub const ps_version_type: TypeInfo = .{
     .id = .ps_version,
-    .name = "Uush.PSVersion",
+    .name = "Uush.Version",
     .summary = "uush runtime, toolchain, platform, and cmdlet catalog metadata.",
-    .default_props = &.{ "UushVersion", "ZigVersion", "Platform", "Arch", "CmdletCount", "ModuleCount" },
+    .default_props = &.{ "Version", "ZigVersion", "Platform", "Arch", "CmdletCount", "ModuleCount" },
     .properties = &.{
-        .{ .name = "UushVersion", .type_name = "String", .doc = "uush release version" },
+        .{ .name = "Version", .type_name = "String", .doc = "uush release version" },
         .{ .name = "ZigVersion", .type_name = "String", .doc = "Zig compiler version" },
         .{ .name = "Platform", .type_name = "String", .doc = "Operating system platform" },
         .{ .name = "Arch", .type_name = "String", .doc = "CPU architecture" },
@@ -73,7 +58,6 @@ pub const error_record_type: TypeInfo = .{
 
 pub const pscore_type_infos = [_]*const types.TypeInfo{
     &verb_info_type,
-    &ps_drive_type,
     &ps_version_type,
 };
 
@@ -94,36 +78,13 @@ pub const pscore_cmdlets = [_]types.CmdletInfo{
     },
     .{
         .verb = .Get,
-        .noun = "PSDrive",
-        .full_name = "Get-PSDrive",
-        .aliases = &.{"gdr"},
-        .summary = "Lists virtual PowerShell drives and mounted Linux filesystems.",
-        .params = &.{
-            .{ .name = "Name", .short = 'n', .type_name = "String", .positional = 0, .doc = "Wildcard filter on drive name or root" },
-            .{ .name = "PSProvider", .type_name = "String", .doc = "Wildcard filter on provider name" },
-        },
-        .output_type = .ps_drive,
-        .example = "Get-PSDrive -PSProvider FileSystem",
-    },
-    .{
-        .verb = .Get,
-        .noun = "PSVersionTable",
-        .full_name = "Get-PSVersionTable",
-        .aliases = &.{"psver"},
+        .noun = "Version",
+        .full_name = "Get-Version",
+        .aliases = &.{ "ver", "uushver" },
         .summary = "Displays uush version, Zig version, platform, architecture, and cmdlet counts.",
         .params = &.{},
         .output_type = .ps_version,
-        .example = "Get-PSVersionTable | Format-List",
-    },
-    .{
-        .verb = .Get,
-        .noun = "ExecutionPolicy",
-        .full_name = "Get-ExecutionPolicy",
-        .aliases = &.{"gep"},
-        .summary = "Returns the active uush script execution policy.",
-        .params = &.{},
-        .output_type = .string,
-        .example = "Get-ExecutionPolicy",
+        .example = "Get-Version | Format-List",
     },
     .{
         .verb = .Clear,
@@ -258,14 +219,8 @@ pub fn execute(
     if (matchesCmdlet(full_name, "Get-Verb", &.{"gverb"})) {
         return try cmdGetVerb(allocator, all_cmdlet_lists, args);
     }
-    if (matchesCmdlet(full_name, "Get-PSDrive", &.{"gdr"})) {
-        return try cmdGetPSDrive(allocator, io, environ, args);
-    }
-    if (matchesCmdlet(full_name, "Get-PSVersionTable", &.{"psver"})) {
-        return try cmdGetPSVersionTable(allocator, all_cmdlet_lists);
-    }
-    if (matchesCmdlet(full_name, "Get-ExecutionPolicy", &.{"gep"})) {
-        return try cmdGetExecutionPolicy(allocator);
+    if (matchesCmdlet(full_name, "Get-Version", &.{ "ver", "uushver" })) {
+        return try cmdGetVersion(allocator, all_cmdlet_lists);
     }
     if (matchesCmdlet(full_name, "Clear-History", &.{"clhy"})) {
         return try cmdClearHistory(allocator, io, environ);
@@ -432,83 +387,7 @@ fn cmdGetVerb(
     return out.toOwnedSlice(allocator);
 }
 
-fn cmdGetPSDrive(
-    allocator: std.mem.Allocator,
-    io: Io,
-    environ: *const std.process.Environ.Map,
-    args: []const Arg,
-) ![]const Value {
-    const name_pat = getParamValue(args, "Name", 'n') orelse firstPositional(args);
-    const provider_pat = getParamValue(args, "PSProvider", null);
-
-    var out: std.ArrayList(Value) = .empty;
-
-    const home_root = environ.get("HOME") orelse "/";
-    const virtuals = [_]struct { name: []const u8, provider: []const u8, root: []const u8 }{
-        .{ .name = "Env", .provider = "Environment", .root = "Env:/" },
-        .{ .name = "Variable", .provider = "Variable", .root = "Variable:/" },
-        .{ .name = "Alias", .provider = "Alias", .root = "Alias:/" },
-        .{ .name = "Home", .provider = "FileSystem", .root = home_root },
-    };
-
-    for (virtuals) |vd| {
-        if (provider_pat) |pp| {
-            if (!types.wildMatch(pp, vd.provider)) continue;
-        }
-        if (name_pat) |np| {
-            if (!types.wildMatch(np, vd.name) and !types.wildMatch(np, vd.root)) continue;
-        }
-        const fields = try allocator.alloc(Field, 5);
-        fields[0] = .{ .name = "Name", .value = .{ .string = vd.name } };
-        fields[1] = .{ .name = "Provider", .value = .{ .string = vd.provider } };
-        fields[2] = .{ .name = "Root", .value = .{ .string = try allocator.dupe(u8, vd.root) } };
-        fields[3] = .{ .name = "UsedBytes", .value = .{ .uint_val = 0 } };
-        fields[4] = .{ .name = "FreeBytes", .value = .{ .uint_val = 0 } };
-        try out.append(allocator, .{ .object = .{ .type_info = &ps_drive_type, .fields = fields } });
-    }
-
-    const include_fs = if (provider_pat) |pp| types.wildMatch(pp, "FileSystem") else true;
-    if (include_fs) {
-        if (try providers_sys.execute(allocator, io, "Get-Mount", &.{}, &.{})) |mounts| {
-            for (mounts) |mv| {
-                if (mv != .object) continue;
-                const obj = mv.object;
-                const root = if (obj.getField("MountPoint")) |f| try f.formatValue(allocator) else continue;
-                const drive_name = if (std.mem.eql(u8, root, "/"))
-                    "Root"
-                else
-                    std.mem.trimStart(u8, root, "/");
-
-                if (name_pat) |np| {
-                    if (!types.wildMatch(np, drive_name) and !types.wildMatch(np, root)) continue;
-                }
-
-                const used_bytes: u64 = if (obj.getField("UsedBytes")) |f| switch (f) {
-                    .uint_val => |n| n,
-                    .int_val => |n| if (n > 0) @intCast(n) else 0,
-                    else => 0,
-                } else 0;
-                const free_bytes: u64 = if (obj.getField("FreeBytes")) |f| switch (f) {
-                    .uint_val => |n| n,
-                    .int_val => |n| if (n > 0) @intCast(n) else 0,
-                    else => 0,
-                } else 0;
-
-                const fields = try allocator.alloc(Field, 5);
-                fields[0] = .{ .name = "Name", .value = .{ .string = drive_name } };
-                fields[1] = .{ .name = "Provider", .value = .{ .string = "FileSystem" } };
-                fields[2] = .{ .name = "Root", .value = .{ .string = root } };
-                fields[3] = .{ .name = "UsedBytes", .value = .{ .uint_val = used_bytes } };
-                fields[4] = .{ .name = "FreeBytes", .value = .{ .uint_val = free_bytes } };
-                try out.append(allocator, .{ .object = .{ .type_info = &ps_drive_type, .fields = fields } });
-            }
-        }
-    }
-
-    return out.toOwnedSlice(allocator);
-}
-
-fn cmdGetPSVersionTable(
+fn cmdGetVersion(
     allocator: std.mem.Allocator,
     all_cmdlet_lists: []const []const CmdletInfo,
 ) ![]const Value {
@@ -518,7 +397,7 @@ fn cmdGetPSVersionTable(
     }
 
     const fields = try allocator.alloc(Field, 6);
-    fields[0] = .{ .name = "UushVersion", .value = .{ .string = "0.5.0" } };
+    fields[0] = .{ .name = "Version", .value = .{ .string = "0.6.0" } };
     fields[1] = .{ .name = "ZigVersion", .value = .{ .string = "0.17.1" } };
     fields[2] = .{ .name = "Platform", .value = .{ .string = "Linux" } };
     fields[3] = .{ .name = "Arch", .value = .{ .string = @tagName(builtin.cpu.arch) } };
@@ -527,12 +406,6 @@ fn cmdGetPSVersionTable(
 
     const out = try allocator.alloc(Value, 1);
     out[0] = .{ .object = .{ .type_info = &ps_version_type, .fields = fields } };
-    return out;
-}
-
-fn cmdGetExecutionPolicy(allocator: std.mem.Allocator) ![]const Value {
-    const out = try allocator.alloc(Value, 1);
-    out[0] = .{ .string = "DeterministicStrict" };
     return out;
 }
 
@@ -801,7 +674,7 @@ test "Get-Verb covers all types.Verb variants and counts matching cmdlets" {
         if (std.mem.eql(u8, vname, "Write")) write_count = cnt;
         if (std.mem.eql(u8, vname, "Format")) format_count = cnt;
     }
-    try std.testing.expectEqual(@as(u64, 5), get_count); // Verb, PSDrive, PSVersionTable, ExecutionPolicy, Error
+    try std.testing.expectEqual(@as(u64, 3), get_count); // Verb, Version, Error
     try std.testing.expectEqual(@as(u64, 4), write_count); // Verbose, Debug, Information, Error
     try std.testing.expectEqual(@as(u64, 2), format_count); // Wide, Custom
 
@@ -816,78 +689,31 @@ test "Get-Verb covers all types.Verb variants and counts matching cmdlets" {
     }
 }
 
-test "Get-PSDrive returns virtual drives and real Linux mounts" {
+test "Get-Version returns expected metadata and aliases" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     var env = std.process.Environ.Map.init(a);
-    try env.put("HOME", "/home/tester");
     var vars = lang.VarStore.init(std.testing.allocator);
     defer vars.deinit();
 
     const lists = [_][]const CmdletInfo{&pscore_cmdlets};
-    const res = (try execute(a, std.testing.io, &env, &vars, &lists, 0, "Get-PSDrive", &.{}, &.{})).?;
-    try std.testing.expect(res.len >= 4);
-
-    var saw_env = false;
-    var saw_var = false;
-    var saw_alias = false;
-    var saw_home = false;
-    var saw_root = false;
-    for (res) |item| {
-        const obj = item.object;
-        try std.testing.expectEqual(types.TypeId.ps_drive, obj.type_info.id);
-        const name = obj.getField("Name").?.string;
-        const root = obj.getField("Root").?.string;
-        if (std.mem.eql(u8, name, "Env")) saw_env = true;
-        if (std.mem.eql(u8, name, "Variable")) saw_var = true;
-        if (std.mem.eql(u8, name, "Alias")) saw_alias = true;
-        if (std.mem.eql(u8, name, "Home")) {
-            saw_home = true;
-            try std.testing.expectEqualStrings("/home/tester", root);
-        }
-        if (std.mem.eql(u8, root, "/")) saw_root = true;
+    for ([_][]const u8{ "Get-Version", "ver", "uushver" }) |cmd| {
+        const res = (try execute(a, std.testing.io, &env, &vars, &lists, 0, cmd, &.{}, &.{})).?;
+        try std.testing.expectEqual(@as(usize, 1), res.len);
+        const obj = res[0].object;
+        try std.testing.expectEqual(types.TypeId.ps_version, obj.type_info.id);
+        try std.testing.expectEqualStrings("Uush.Version", obj.type_info.name);
+        try std.testing.expectEqualStrings("0.6.0", obj.getField("Version").?.string);
+        try std.testing.expectEqualStrings("0.17.1", obj.getField("ZigVersion").?.string);
+        try std.testing.expectEqualStrings("Linux", obj.getField("Platform").?.string);
+        try std.testing.expectEqualStrings(@tagName(builtin.cpu.arch), obj.getField("Arch").?.string);
+        try std.testing.expectEqual(@as(u64, 12), obj.getField("CmdletCount").?.uint_val);
+        try std.testing.expectEqual(@as(u64, 1), obj.getField("ModuleCount").?.uint_val);
     }
-    try std.testing.expect(saw_env and saw_var and saw_alias and saw_home);
-    try std.testing.expect(saw_root);
-}
-
-test "Get-PSVersionTable returns expected metadata" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var env = std.process.Environ.Map.init(a);
-    var vars = lang.VarStore.init(std.testing.allocator);
-    defer vars.deinit();
-
-    const lists = [_][]const CmdletInfo{&pscore_cmdlets};
-    const res = (try execute(a, std.testing.io, &env, &vars, &lists, 0, "psver", &.{}, &.{})).?;
-    try std.testing.expectEqual(@as(usize, 1), res.len);
-    const obj = res[0].object;
-    try std.testing.expectEqual(types.TypeId.ps_version, obj.type_info.id);
-    try std.testing.expectEqualStrings("0.5.0", obj.getField("UushVersion").?.string);
-    try std.testing.expectEqualStrings("0.17.1", obj.getField("ZigVersion").?.string);
-    try std.testing.expectEqualStrings("Linux", obj.getField("Platform").?.string);
-    try std.testing.expectEqualStrings(@tagName(builtin.cpu.arch), obj.getField("Arch").?.string);
-    try std.testing.expectEqual(@as(u64, 14), obj.getField("CmdletCount").?.uint_val);
-    try std.testing.expectEqual(@as(u64, 1), obj.getField("ModuleCount").?.uint_val);
-}
-
-test "Get-ExecutionPolicy returns DeterministicStrict" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var env = std.process.Environ.Map.init(a);
-    var vars = lang.VarStore.init(std.testing.allocator);
-    defer vars.deinit();
-
-    const lists = [_][]const CmdletInfo{&pscore_cmdlets};
-    const res = (try execute(a, std.testing.io, &env, &vars, &lists, 0, "Get-ExecutionPolicy", &.{}, &.{})).?;
-    try std.testing.expectEqual(@as(usize, 1), res.len);
-    try std.testing.expectEqualStrings("DeterministicStrict", res[0].string);
+    try std.testing.expectEqual(@as(usize, 12), pscore_cmdlets.len);
+    try std.testing.expectEqual(@as(usize, 2), pscore_type_infos.len);
 }
 
 test "Clear-Variable empties value while keeping variable registered" {

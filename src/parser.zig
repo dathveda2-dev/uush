@@ -101,7 +101,32 @@ fn parseStage(allocator: std.mem.Allocator, seg: []const u8) !Stage {
         }
 
         const start = pos;
-        while (pos < seg.len and !std.ascii.isWhitespace(seg[pos])) : (pos += 1) {}
+        var in_sq = false;
+        var in_dq = false;
+        while (pos < seg.len) : (pos += 1) {
+            const ch = seg[pos];
+            if (in_sq) {
+                if (ch == '\'') in_sq = false;
+                continue;
+            }
+            if (in_dq) {
+                if (ch == '\\' and pos + 1 < seg.len) {
+                    pos += 1;
+                    continue;
+                }
+                if (ch == '"') in_dq = false;
+                continue;
+            }
+            if (ch == '\'') {
+                in_sq = true;
+                continue;
+            }
+            if (ch == '"') {
+                in_dq = true;
+                continue;
+            }
+            if (std.ascii.isWhitespace(ch)) break;
+        }
         const tok = seg[start..pos];
 
         if (tok.len >= 2 and tok[0] == '-' and std.ascii.isAlphabetic(tok[1])) {

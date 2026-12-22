@@ -87,7 +87,7 @@ pub const pscompat_cmdlets = [_]CmdletInfo{
         .noun = "Object",
         .full_name = "New-Object",
         .aliases = &.{"nobj"},
-        .summary = "Creates a dynamic PSCustomObject from comma/semicolon-separated Key=Value pairs.",
+        .summary = "Creates a dynamic Uush.CustomObject from comma/semicolon-separated Key=Value pairs.",
         .params = &.{
             .{ .name = "Property", .short = 'p', .type_name = "String", .positional = 0, .doc = "Key=Value pairs separated by ',' or ';'" },
         },
@@ -564,7 +564,7 @@ fn cmdNewObject(allocator: std.mem.Allocator, args: []const Arg) ![]const Value 
     const ti = try buildDynamicTypeInfo(
         allocator,
         .custom,
-        "PSCustomObject",
+        "Uush.CustomObject",
         "Dynamic custom object created by New-Object.",
         owned_fields,
         &.{},
@@ -1090,7 +1090,7 @@ test "New-Object parses typed literals with comma and semicolon separators" {
     const res = (try execute(a, std.testing.io, &.{}, "New-Object", &args, &.{})).?;
     try std.testing.expectEqual(@as(usize, 1), res.len);
     const obj = res[0].object;
-    try std.testing.expectEqualStrings("PSCustomObject", obj.type_info.name);
+    try std.testing.expectEqualStrings("Uush.CustomObject", obj.type_info.name);
     try std.testing.expectEqualStrings("alpha", obj.getField("Name").?.string);
     try std.testing.expectEqual(@as(i64, 42), obj.getField("Count").?.int_val);
     try std.testing.expectApproxEqAbs(@as(f64, 3.5), obj.getField("Ratio").?.float_val, 0.0001);
@@ -1116,7 +1116,7 @@ test "Add-Member appends typed field onto piped objects" {
     const updated = (try execute(a, std.testing.io, &.{}, "Add-Member", &add_args, base)).?;
     try std.testing.expectEqual(@as(usize, 1), updated.len);
     const obj = updated[0].object;
-    try std.testing.expectEqualStrings("PSCustomObject", obj.type_info.name);
+    try std.testing.expectEqualStrings("Uush.CustomObject", obj.type_info.name);
     try std.testing.expectEqual(@as(usize, 3), obj.fields.len);
     try std.testing.expectEqual(@as(usize, 3), obj.type_info.properties.len);
     try std.testing.expectEqualStrings("svc1", obj.getField("Name").?.string);

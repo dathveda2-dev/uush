@@ -1752,14 +1752,15 @@ fn classifyModuleName(allocator: std.mem.Allocator, list: []const CmdletInfo, id
         if (std.ascii.eqlIgnoreCase(c.full_name, "Split-Path")) return "Uush.Path";
         if (std.ascii.eqlIgnoreCase(c.full_name, "Get-LocalUser")) return "Uush.Admin";
         if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Host")) return "Uush.Hardware";
-        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-CimInstance")) return "Uush.Cim";
-        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Verb")) return "Uush.PSCore";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-HardwareInfo")) return "Uush.LinuxHw";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Verb")) return "Uush.Shell";
         if (std.ascii.eqlIgnoreCase(c.full_name, "Test-Connection")) return "Uush.NetText";
         if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Flatpak")) return "Uush.Desktop";
         if (std.ascii.eqlIgnoreCase(c.full_name, "Skip-Object")) return "Uush.Text";
         if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Partition")) return "Uush.Kernel";
         if (std.ascii.eqlIgnoreCase(c.full_name, "Get-EnvPath")) return "Uush.Dev";
-        if (std.ascii.eqlIgnoreCase(c.full_name, "New-Object")) return "Uush.PSCompat";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "New-Object")) return "Uush.Object";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Set-Prompt")) return "Uush.Ricing";
     }
     return std.fmt.allocPrint(allocator, "Uush.Module{d}", .{idx + 1});
 }
