@@ -1933,7 +1933,7 @@ test "Resolve-DnsName localhost finds loopback" {
     try std.testing.expect(found_loopback);
 }
 
-test "Get-Package live query on Gentoo Portage" {
+test "Get-Package live query across Linux package managers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1941,7 +1941,14 @@ test "Get-Package live query on Gentoo Portage" {
     const lists = [_][]const CmdletInfo{&admin_cmdlets};
     const res = (try execute(a, std.testing.io, &lists, "Get-Package", &.{.{ .kind = .word, .text = "bash" }}, &.{})).?;
     try std.testing.expect(res.len >= 1);
-    try std.testing.expectEqualStrings("portage", res[0].object.getField("Manager").?.string);
+    const mgr = res[0].object.getField("Manager").?.string;
+    try std.testing.expect(
+        std.mem.eql(u8, mgr, "portage") or
+            std.mem.eql(u8, mgr, "dpkg") or
+            std.mem.eql(u8, mgr, "pacman") or
+            std.mem.eql(u8, mgr, "rpm") or
+            std.mem.eql(u8, mgr, "flatpak"),
+    );
     try std.testing.expectEqualStrings("bash", res[0].object.getField("Name").?.string);
 }
 

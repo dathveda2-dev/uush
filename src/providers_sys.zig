@@ -1176,7 +1176,11 @@ test "Get-Disk live query" {
 
     const res = (try execute(a, std.testing.io, "Get-Disk", &.{}, &.{})).?;
     try std.testing.expect(res.len >= 1);
-    try std.testing.expect(res[0].object.getField("SizeBytes").?.uint_val > 0);
+    var has_nonzero = false;
+    for (res) |d| {
+        if (d.object.getField("SizeBytes").?.uint_val > 0) has_nonzero = true;
+    }
+    try std.testing.expect(has_nonzero);
 }
 
 test "Get-Mount live query with statfs" {

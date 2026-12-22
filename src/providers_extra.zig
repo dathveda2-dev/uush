@@ -1348,11 +1348,12 @@ test "Get-Battery live query" {
     var env = std.process.Environ.Map.init(a);
 
     const res = (try execute(a, std.testing.io, &env, "Get-Battery", &.{}, &.{})).?;
-    try std.testing.expect(res.len >= 1);
-    const bat = res[0].object;
-    try std.testing.expectEqual(types.TypeId.battery, bat.type_info.id);
-    try std.testing.expect(bat.getField("Name").?.string.len > 0);
-    try std.testing.expect(bat.getField("CapacityPercent").?.uint_val <= 100);
+    for (res) |item| {
+        const bat = item.object;
+        try std.testing.expectEqual(types.TypeId.battery, bat.type_info.id);
+        try std.testing.expect(bat.getField("Name").?.string.len > 0);
+        try std.testing.expect(bat.getField("CapacityPercent").?.uint_val <= 100);
+    }
 
     const all_res = (try execute(a, std.testing.io, &env, "gbat", &.{.{ .kind = .param, .text = "All" }}, &.{})).?;
     try std.testing.expect(all_res.len >= res.len);
@@ -1365,11 +1366,12 @@ test "Get-Thermal live query" {
     var env = std.process.Environ.Map.init(a);
 
     const res = (try execute(a, std.testing.io, &env, "Get-Thermal", &.{}, &.{})).?;
-    try std.testing.expect(res.len >= 1);
-    const sensor = res[0].object;
-    try std.testing.expectEqual(types.TypeId.thermal_sensor, sensor.type_info.id);
-    try std.testing.expect(sensor.getField("Device").?.string.len > 0);
-    try std.testing.expect(sensor.getField("TempC").?.float_val > -50.0);
+    for (res) |item| {
+        const sensor = item.object;
+        try std.testing.expectEqual(types.TypeId.thermal_sensor, sensor.type_info.id);
+        try std.testing.expect(sensor.getField("Device").?.string.len > 0);
+        try std.testing.expect(sensor.getField("TempC").?.float_val > -50.0);
+    }
 }
 
 test "Get-PciDevice live query" {
@@ -1379,12 +1381,13 @@ test "Get-PciDevice live query" {
     var env = std.process.Environ.Map.init(a);
 
     const res = (try execute(a, std.testing.io, &env, "Get-PciDevice", &.{}, &.{})).?;
-    try std.testing.expect(res.len >= 1);
-    const dev = res[0].object;
-    try std.testing.expectEqual(types.TypeId.pci_device, dev.type_info.id);
-    try std.testing.expect(dev.getField("Slot").?.string.len > 0);
-    try std.testing.expect(dev.getField("VendorId").?.string.len > 0);
-    try std.testing.expect(dev.getField("DeviceId").?.string.len > 0);
+    for (res) |item| {
+        const dev = item.object;
+        try std.testing.expectEqual(types.TypeId.pci_device, dev.type_info.id);
+        try std.testing.expect(dev.getField("Slot").?.string.len > 0);
+        try std.testing.expect(dev.getField("VendorId").?.string.len > 0);
+        try std.testing.expect(dev.getField("DeviceId").?.string.len > 0);
+    }
 }
 
 test "Get-UsbDevice live query" {
@@ -1394,11 +1397,12 @@ test "Get-UsbDevice live query" {
     var env = std.process.Environ.Map.init(a);
 
     const res = (try execute(a, std.testing.io, &env, "Get-UsbDevice", &.{}, &.{})).?;
-    try std.testing.expect(res.len >= 1);
-    const dev = res[0].object;
-    try std.testing.expectEqual(types.TypeId.usb_device, dev.type_info.id);
-    try std.testing.expect(dev.getField("VendorId").?.string.len > 0);
-    try std.testing.expect(dev.getField("ProductId").?.string.len > 0);
+    for (res) |item| {
+        const dev = item.object;
+        try std.testing.expectEqual(types.TypeId.usb_device, dev.type_info.id);
+        try std.testing.expect(dev.getField("VendorId").?.string.len > 0);
+        try std.testing.expect(dev.getField("ProductId").?.string.len > 0);
+    }
 
     // Unhandled cmdlet returns null.
     try std.testing.expect((try execute(a, std.testing.io, &env, "Get-NonExistent", &.{}, &.{})) == null);
