@@ -16,8 +16,8 @@ flowchart TD
     Parser --> Shell["Shell Executor & Pipeline Engine<br/>(src/shell.zig)"]
 
     subgraph Registry["Reflection Registry (src/cmdlets.zig + src/types.zig)"]
-        Cmds["204 Comptime Cmdlets<br/>17 Modules · 258 Aliases"]
-        Types["107 TypeInfo Schemas<br/>(Value / Object / PropertyInfo)"]
+        Cmds["207 Comptime Cmdlets<br/>17 Modules · 261 Aliases"]
+        Types["108 TypeInfo Schemas<br/>(Value / Object / PropertyInfo)"]
     end
 
     Shell -->|"Lookup, Aliases, Fuzzy Suggest"| Registry
@@ -55,13 +55,13 @@ Structured values carry a pointer to a compile-time `TypeInfo` descriptor (`src/
 
 ### Comptime Registration & Automated Audit
 
-All **204 cmdlets** across **17 modules** (`all_cmdlet_lists` / `module_names`) and **107 `TypeInfo` schemas** (`all_type_infos`) are registered statically in `src/cmdlets.zig`. `Get-Module`, `Get-Command`, `Get-Member`, `Get-Help`, `$_.` tab-completion, `-Param` completion, and `scripts/gen-docs.py` all read from this single source of truth.
+All **207 cmdlets** across **17 modules** (`all_cmdlet_lists` / `module_names`) and **108 `TypeInfo` schemas** (`all_type_infos`) are registered statically in `src/cmdlets.zig`. `Get-Module`, `Get-Command`, `Get-Member`, `Get-Help`, `$_.` tab-completion, `-Param` completion, and `scripts/gen-docs.py` all read from this single source of truth.
 
 `zig build test` executes an automated registry audit (`src/cmdlets.zig`) that guarantees:
 
-- Exact registered cmdlet count matches the suite invariant (204).
+- Exact registered cmdlet count matches the suite invariant (207).
 - Zero case-insensitive collisions across all canonical cmdlet names.
-- Zero case-insensitive collisions across all 258 built-in aliases.
+- Zero case-insensitive collisions across all 261 built-in aliases.
 - Every structured `output_type` has a corresponding `TypeInfo` entry in `all_type_infos` so `Get-Member` and `$_.` completion never drift.
 
 ---

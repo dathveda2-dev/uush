@@ -115,6 +115,7 @@ pub const TypeId = enum(u16) {
     size_conversion,
     diff_line,
     shell_stats,
+    zoxide_entry,
     custom,
 };
 

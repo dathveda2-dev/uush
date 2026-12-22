@@ -323,11 +323,15 @@ pub const Shell = struct {
             self.last_exit_code = res.exit_code;
         }
 
-        // Fire ChPwd hooks if directory changed
+        // Fire ChPwd hooks + auto-track zoxide + update OLDPWD if directory changed
         if (!res.should_exit) {
             const new_cwd = std.process.currentPathAlloc(self.io, a) catch "";
             if (prev_cwd.len > 0 and new_cwd.len > 0 and !std.mem.eql(u8, prev_cwd, new_cwd)) {
+                self.environ.put("OLDPWD", prev_cwd) catch {};
                 self.environ.put("PWD", new_cwd) catch {};
+                if (self.prompt_cfg.zoxide_available) {
+                    ricing.trackZoxideDir(a, self.io, self.environ, new_cwd);
+                }
                 self.runHooks(.ChPwd, stdout);
             }
         }
@@ -1082,6 +1086,9 @@ fn resolveStageCmdlet(stage: parser.Stage) ?*const types.CmdletInfo {
         std.ascii.eqlIgnoreCase(info.full_name, "Get-Prompt") or
         std.ascii.eqlIgnoreCase(info.full_name, "Set-Hook") or
         std.ascii.eqlIgnoreCase(info.full_name, "Get-Hook") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Invoke-Zoxide") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Select-Zoxide") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-Zoxide") or
         std.ascii.eqlIgnoreCase(info.full_name, "Where-Object") or
         std.ascii.eqlIgnoreCase(info.full_name, "Select-Object") or
         std.ascii.eqlIgnoreCase(info.full_name, "ForEach-Object") or

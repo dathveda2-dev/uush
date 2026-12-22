@@ -1,6 +1,6 @@
 # uush Cmdlet Reference (v0.6.0)
 
-**204 cmdlets** across **17 modules** with **258 built-in aliases**.
+**207 cmdlets** across **17 modules** with **261 built-in aliases**.
 
 > Auto-generated from the live `uush` Reflection Registry (`Get-Module`, `Get-Command`, `Get-Help`) via `python3 scripts/gen-docs.py`. Do not edit by hand; run `python3 scripts/gen-docs.py --check` to verify sync.
 
@@ -24,7 +24,7 @@
 | [Uush.Kernel](#uushkernel) | 14 | 18 |
 | [Uush.Dev](#uushdev) | 12 | 15 |
 | [Uush.Object](#uushobject) | 10 | 11 |
-| [Uush.Ricing](#uushricing) | 8 | 10 |
+| [Uush.Ricing](#uushricing) | 11 | 13 |
 
 ## Uush.Core
 
@@ -834,9 +834,12 @@ Get-ShellStats
 | `Remove-Env` | `unset` | -Name &lt;String&gt; | `null_val` | Removes a live environment variable from the shell environment. |
 | `Set-Hook` | `shook` | -Event &lt;String&gt;, -Command &lt;String&gt;, -Clear &lt;Switch&gt; | `null_val` | Registers or clears shell lifecycle hooks (PreCmd, ChPwd, PreExec). |
 | `Get-Hook` | `ghook` | -Event &lt;String&gt; | `custom` | Lists registered lifecycle hooks across PreCmd, ChPwd, and PreExec. |
+| `Invoke-Zoxide` | `z` | -Query &lt;String&gt;, -Interactive &lt;Switch&gt; | `null_val` | Jumps to a frecent directory via zoxide (supports 'z', 'z -', local paths, and '-Interactive'). |
+| `Select-Zoxide` | `zi` | -Query &lt;String&gt; | `null_val` | Opens an interactive zoxide directory picker (fzf) and jumps to the selected path. |
+| `Get-Zoxide` | `zq` | -Query &lt;String&gt; | `zoxide_entry` | Queries zoxide directory frecency entries as typed Linux.ZoxideEntry objects. |
 
 <details>
-<summary>Uush.Ricing Examples (8)</summary>
+<summary>Uush.Ricing Examples (11)</summary>
 
 ```sh
 # Set-Prompt
@@ -855,6 +858,12 @@ unset EDITOR
 Set-Hook -Event ChPwd -Command 'zoxide add "$PWD"'
 # Get-Hook
 Get-Hook -Event ChPwd
+# Invoke-Zoxide
+z projects
+# Select-Zoxide
+zi
+# Get-Zoxide
+Get-Zoxide | Where-Object { $_.Score -gt 5 } | Select-Object -First 10
 ```
 
 </details>

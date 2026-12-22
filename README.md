@@ -12,12 +12,12 @@
   <a href="https://github.com/dathveda2-dev/uush/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/dathveda2-dev/uush/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/dathveda2-dev/uush/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/dathveda2-dev/uush?color=8B5CF6&label=release"></a>
   <a href="https://ziglang.org/"><img alt="Zig 0.17.1" src="https://img.shields.io/badge/zig-0.17.1-F7A41D?logo=zig&logoColor=white"></a>
-  <a href="./docs/CMDLETS.md"><img alt="204 reflected cmdlets" src="https://img.shields.io/badge/cmdlets-204%20reflected-8B5CF6"></a>
+  <a href="./docs/CMDLETS.md"><img alt="207 reflected cmdlets" src="https://img.shields.io/badge/cmdlets-207%20reflected-8B5CF6"></a>
   <a href="#architecture"><img alt="1.8 ms startup" src="https://img.shields.io/badge/startup-1.8%20ms-10B981"></a>
   <a href="./LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-C026D3"></a>
 </p>
 
-[Quickstart](#quickstart) · [Examples](#examples) · [Ricing](./docs/RICING.md) · [All 204 Cmdlets](./docs/CMDLETS.md) · [Architecture](./docs/ARCHITECTURE.md) · [Manpage](./man/uush.1)
+[Quickstart](#quickstart) · [Examples](#examples) · [Ricing](./docs/RICING.md) · [All 207 Cmdlets](./docs/CMDLETS.md) · [Architecture](./docs/ARCHITECTURE.md) · [Manpage](./man/uush.1)
 
 </div>
 
@@ -32,10 +32,10 @@
 ## What makes `uush` different?
 
 - **Linux-native object pipelines:** Direct structured readers for `/proc`, `/sys`, `AF_NETLINK`, DMI, DRM, `statfs(2)`, **OpenRC / systemd**, **Portage / dpkg / pacman**, and **Flatpak**—no fragile `awk`/`grep`/`sed` scraping.
-- **Live runtime reflection:** Every cmdlet, alias, parameter, and output type is self-describing at runtime via `Get-Module`, `Get-Command`, `Get-Member`, `Get-Help`, `Get-Alias`, and `Get-Verb` (**204 cmdlets · 258 aliases · 107 types**).
+- **Live runtime reflection:** Every cmdlet, alias, parameter, and output type is self-describing at runtime via `Get-Module`, `Get-Command`, `Get-Member`, `Get-Help`, `Get-Alias`, and `Get-Verb` (**207 cmdlets · 261 aliases · 108 types**).
 - **1.8 ms startup & 2.7 MB binary:** Single-threaded Zig 0.17.1 `ReleaseFast` build with full LTO, native CPU tuning, zero GC, and zero runtime VM.
 - **Real Linux shell ergonomics:** `&&`, `||`, `;`, nested `$(...)` command substitution, `>` / `>>` redirection, live mutable `export`/`unset` and `alias`/`unalias`, `~/.uushrc` with `source`, O(depth)-RAM streaming recursive walks, and instant `Ctrl+C` cancellation.
-- **First-class ricing:** Auto-detected **Starship** multi-line and right prompts, **Oh-My-Posh**, **zoxide** via `ChPwd` hooks, `PreCmd`/`PreExec` hooks, and native **OSC 7 / OSC 133** semantic prompt marks for Kitty, Ghostty, WezTerm, Alacritty, Foot, and Konsole.
+- **First-class ricing:** Auto-detected **Starship** multi-line and right prompts, **Oh-My-Posh**, native **zoxide** (`z`, `zi`, typed `Get-Zoxide` + automatic directory tracking), `PreCmd`/`ChPwd`/`PreExec` hooks, and native **OSC 7 / OSC 133** semantic prompt marks for Kitty, Ghostty, WezTerm, Alacritty, Foot, and Konsole.
 - **Seamless POSIX fallback:** Smart short aliases (`ls`, `uname`, `git`), `!cmd` raw bypass, mixed external ↔ object pipelines (`ip -j addr | ConvertFrom-Json`), terminal-width auto-fitting tables, and Levenshtein fuzzy typo suggestions.
 
 ## Quick Comparison
@@ -173,8 +173,8 @@ source ~/.uushrc
 # Use Starship multi-line + right prompt (or -OhMyPosh / -Builtin / -Command "...")
 Set-Prompt -Starship -RightCommand starship
 
-# Update zoxide on every directory change
-Set-Hook -Event ChPwd -Command 'zoxide add "$PWD"'
+# Native zoxide (`z`, `zi`, `Get-Zoxide`) auto-tracks `cd` when zoxide is on $PATH
+# (set `export UUSH_NO_ZOXIDE=1` to opt out)
 
 # User aliases & live environment exported to child processes
 alias ll 'Get-ChildItem -Force'
@@ -188,7 +188,7 @@ See [`examples/uushrc.example`](./examples/uushrc.example) and [`docs/RICING.md`
 
 ## 17 Built-in Reflected Modules
 
-All **204 cmdlets**, **258 aliases**, and **107 typed object schemas** are discoverable live via `Get-Module`, `Get-Command -Module <Name>`, `Get-Member`, and `Get-Help <Cmdlet>`:
+All **207 cmdlets**, **261 aliases**, and **108 typed object schemas** are discoverable live via `Get-Module`, `Get-Command -Module <Name>`, `Get-Member`, and `Get-Help <Cmdlet>`:
 
 | Module | Cmdlets | Aliases | Focus |
 | :--- | ---: | ---: | :--- |
@@ -208,8 +208,8 @@ All **204 cmdlets**, **258 aliases**, and **107 typed object schemas** are disco
 | `Uush.Kernel` | 14 | 18 | Load average, rlimits, process trees, boot/UEFI info, capabilities, namespaces |
 | `Uush.Dev` | 12 | 15 | ELF inspector, MIME detection, executable lookup, LOC counter, BLAKE3 duplicate finder |
 | `Uush.Object` | 10 | 11 | Dynamic objects, `Add-Member`, size conversion, Unicode `Get-Tree`, calendar, RSS stats |
-| `Uush.Ricing` | 8 | 10 | Prompt modes, `PreCmd`/`ChPwd`/`PreExec` hooks, live env & alias management |
-| **Total** | **204** | **258** | **107 reflected object types** |
+| `Uush.Ricing` | 11 | 13 | Prompt modes, native zoxide (`z`/`zi`/`Get-Zoxide`), `PreCmd`/`ChPwd`/`PreExec` hooks, env & aliases |
+| **Total** | **207** | **261** | **108 reflected object types** |
 
 Browse every cmdlet, signature, alias, and example in [`docs/CMDLETS.md`](./docs/CMDLETS.md).
 
@@ -220,7 +220,7 @@ Browse every cmdlet, signature, alias, and example in [`docs/CMDLETS.md`](./docs
 ```mermaid
 flowchart LR
     Input["REPL / Script / -c"] --> Parser["Lexer & Parser<br/>(pipes, &&, ||, $(...))"]
-    Parser --> Dispatch["Reflected Dispatcher<br/>(204 cmdlets · 258 aliases · POSIX fallback)"]
+    Parser --> Dispatch["Reflected Dispatcher<br/>(207 cmdlets · 261 aliases · POSIX fallback)"]
     Dispatch --> Providers["17 Linux Providers<br/>(/proc · /sys · AF_NETLINK · ELF · Git)"]
     Dispatch --> Exec["External Process Runner<br/>(live env · mixed JSON pipelines)"]
     Providers --> Stream["Typed Value Stream<br/>(O(depth) RAM · Ctrl+C safe)"]
@@ -235,7 +235,7 @@ Dive deeper in [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) and [`SPEC.md`](
 
 ## Documentation
 
-- [`docs/CMDLETS.md`](./docs/CMDLETS.md) — Complete reference for all 204 cmdlets
+- [`docs/CMDLETS.md`](./docs/CMDLETS.md) — Complete reference for all 207 cmdlets
 - [`docs/RICING.md`](./docs/RICING.md) — Starship, Oh-My-Posh, zoxide, hooks, and terminal integration
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Internal pipeline, reflection, and streaming design
 - [`docs/COMPARISON.md`](./docs/COMPARISON.md) — Detailed comparison against Bash, Zsh, Nushell, and PowerShell

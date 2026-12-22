@@ -179,22 +179,27 @@ Get-Hook -Event ChPwd
 Set-Hook -Event ChPwd -Clear
 ```
 
-### zoxide Integration
+### Native `zoxide` Integration (`z`, `zi`, `zq`)
 
-Track every directory change automatically with `zoxide`:
+When `zoxide` is found on `$PATH`, `uush` automatically tracks directory changes via `zoxide add` (opt out with `export UUSH_NO_ZOXIDE=1`) and exposes three built-in `Uush.Ricing` cmdlets—zero shell init glue required:
+
+| Cmdlet | Alias | Behavior |
+| --- | --- | --- |
+| `Invoke-Zoxide` | `z` | Jump to a frecent directory (`z`, `z -` for `$OLDPWD`, local paths like `z src`, fuzzy `z myproj`, or `z -i` for interactive mode) |
+| `Select-Zoxide` | `zi` | Open the interactive `zoxide` + `fzf` directory picker and jump directly |
+| `Get-Zoxide` | `zq` | Emit `zoxide` scores as typed `Linux.ZoxideEntry` objects (`Score`, `Path`) |
 
 ```sh
-# ~/.uushrc
-Set-Hook -Event ChPwd -Command 'zoxide add "$PWD"'
+# Jump directly by frecency, go back, or pick interactively
+z myproj
+z -
+zi
+
+# Query your zoxide database as typed objects
+Get-Zoxide | Where-Object { $_.Score -gt 5 } | Select-Object -First 10
 ```
 
-Then jump to frecent directories quickly:
-
-```sh
-cd $(zoxide query myproj)
-# or wrap it with a user alias:
-alias zz='cd $(zoxide query)'
-```
+You can still register custom `ChPwd` hooks (for example, `direnv` or terminal title updates) alongside automatic `zoxide` tracking.
 
 ---
 

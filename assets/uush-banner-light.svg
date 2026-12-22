@@ -24,6 +24,6 @@
     <line x1="2" y1="143" x2="584" y2="143" stroke="#DDD6FE" stroke-width="1"/>
     <line x1="2" y1="143" x2="54" y2="143" stroke="#7C3AED" stroke-width="2"/>
 
-    <text x="2" y="165" font-family="'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="0.05" fill="#475569">204 Reflected Cmdlets · 1.8 ms Startup · Zig 0.17.1 · Starship &amp; zoxide Ready</text>
+    <text x="2" y="165" font-family="'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="0.05" fill="#475569">207 Reflected Cmdlets · 1.8 ms Startup · Zig 0.17.1 · Starship &amp; zoxide Ready</text>
   </g>
 </svg>

@@ -28,10 +28,15 @@ Set-Prompt -Auto -Osc133 on -Osc7 on
 # Set-Prompt -RightCommand 'printf "{duration}ms"'
 
 # ---------------------------------------------------------------------------
-# Lifecycle Hooks (PreCmd, ChPwd, PreExec)
+# Lifecycle Hooks (PreCmd, ChPwd, PreExec) & Native zoxide
 # ---------------------------------------------------------------------------
-# Track visited directories with zoxide whenever you run `cd`:
-# Set-Hook -Event ChPwd -Command 'zoxide add "$PWD"'
+# Note: When `zoxide` is on $PATH, uush automatically tracks visited
+# directories and enables `z`, `zi`, and `Get-Zoxide` (`zq`) out of the box.
+# To disable automatic zoxide tracking, uncomment:
+# export UUSH_NO_ZOXIDE=1
+
+# Example ChPwd hook:
+# Set-Hook -Event ChPwd -Command 'Write-Verbose "entered $PWD"'
 
 # Example PreCmd hook:
 # Set-Hook -Event PreCmd -Command 'printf "\033]0;uush: %s\007" "$PWD"'

@@ -64,10 +64,10 @@ def check(name, cond, detail=""):
 def test_big_things():
     print("\n=== 1. BIG THINGS (OS Introspection, Pipelines, JSON, Mixed Pipes) ===")
 
-    # 1.1 Reflection registry count == 204 pure Linux-native cmdlets
+    # 1.1 Reflection registry count == 207 pure Linux-native cmdlets
     r = run_c("Get-Command | ConvertTo-Json")
     cmds = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-    check("Get-Command reflects exactly 204 Linux-native cmdlets", r.returncode == 0 and len(cmds) == 204, f"rc={r.returncode} count={len(cmds)} stderr={r.stderr}")
+    check("Get-Command reflects exactly 207 Linux-native cmdlets", r.returncode == 0 and len(cmds) == 207, f"rc={r.returncode} count={len(cmds)} stderr={r.stderr}")
 
     # 1.2 Get-SystemInfo live kernel/host introspection
     r = run_c("Get-SystemInfo | ConvertTo-Json")
@@ -725,7 +725,7 @@ def test_v05_200_cmdlet_suite():
 
         r = run_c("$UushVersion | ConvertTo-Json")
         pv = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("$UushVersion reports v0.6.0 / 204 cmdlets", r.returncode == 0 and len(pv) == 1 and pv[0].get("Version") == "0.6.0" and pv[0].get("CmdletCount") == 204, f"out={r.stdout}")
+        check("$UushVersion reports v0.6.0 / 207 cmdlets", r.returncode == 0 and len(pv) == 1 and pv[0].get("Version") == "0.6.0" and pv[0].get("CmdletCount") == 207, f"out={r.stdout}")
 
         r = run_c("Get-Command -Module Uush.LinuxHw | Get-Count")
         check("Get-Command -Module Uush.LinuxHw | Get-Count == 10", r.returncode == 0 and r.stdout.strip() == "10", f"out={r.stdout!r}")
@@ -873,7 +873,7 @@ def test_v05_200_cmdlet_suite():
 
         r = run_c("Get-ShellStats | ConvertTo-Json")
         ss = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-ShellStats reports live RSS + 204 Cmdlets + 17 Modules", r.returncode == 0 and len(ss) == 1 and ss[0].get("Cmdlets") == 204 and ss[0].get("Modules") == 17 and ss[0].get("RssBytes", 0) > 0, f"out={r.stdout}")
+        check("Get-ShellStats reports live RSS + 207 Cmdlets + 17 Modules", r.returncode == 0 and len(ss) == 1 and ss[0].get("Cmdlets") == 207 and ss[0].get("Modules") == 17 and ss[0].get("RssBytes", 0) > 0, f"out={r.stdout}")
 
         # 6.9 Cold-start speed test: 10 invocations of `uush -c "Get-Host"` < 250ms total (< 25ms avg!)
         t0 = time.time()
@@ -922,15 +922,37 @@ def test_v06_linux_shell_and_ricing():
             f"rc={r.returncode} out={r.stdout!r} err={r.stderr!r}",
         )
 
-        # 7.5 ChPwd hook fires automatically when `cd` changes directory (zoxide pattern!)
+        # 7.5 ChPwd hook fires automatically when `cd` changes directory + `cd -` OLDPWD
         hook_log = os.path.join(tmp, "chpwd.log")
-        r = run_c("", stdin_text=f"Set-Hook -Event ChPwd -Command 'Add-Content -Path {hook_log} -Value moved'\ncd {tmp}\n")
+        r = run_c("", stdin_text=f"Set-Hook -Event ChPwd -Command 'Add-Content -Path {hook_log} -Value moved'\ncd {tmp}\ncd -\npwd | ConvertTo-Json\n")
         logged = open(hook_log).read() if os.path.exists(hook_log) else ""
         check(
-            "`Set-Hook -Event ChPwd` fires automatically on `cd`",
-            r.returncode == 0 and "moved" in logged,
-            f"rc={r.returncode} logged={logged!r} err={r.stderr!r}",
+            "`Set-Hook -Event ChPwd` fires on `cd` and `cd -` restores $OLDPWD",
+            r.returncode == 0 and "moved" in logged and REPO_DIR in r.stdout,
+            f"rc={r.returncode} logged={logged!r} out={r.stdout!r} err={r.stderr!r}",
         )
+
+        # 7.5b Native zoxide integration (`z`, `z -`, `Get-Zoxide` / `zq`) when zoxide is installed
+        if shutil.which("zoxide"):
+            zo_db = os.path.join(tmp, "zo_db")
+            zo_target = os.path.join(tmp, "rocket_lab", "orbiter")
+            os.makedirs(zo_db, exist_ok=True)
+            os.makedirs(zo_target, exist_ok=True)
+            zo_env = {**os.environ, "NO_COLOR": "1", "_ZO_DATA_DIR": zo_db}
+            r_zo = subprocess.run(
+                [UUSH],
+                input=f"cd {zo_target}\ncd {tmp}\nz orbiter\npwd | ConvertTo-Json\nGet-Zoxide | ConvertTo-Json\nz -\npwd | ConvertTo-Json\n",
+                text=True,
+                capture_output=True,
+                cwd=REPO_DIR,
+                timeout=15,
+                env=zo_env,
+            )
+            check(
+                "Native zoxide auto-tracks `cd`, jumps with `z`, queries typed `Get-Zoxide`, and returns via `z -`",
+                r_zo.returncode == 0 and zo_target in r_zo.stdout and '"Score":' in r_zo.stdout and tmp in r_zo.stdout,
+                f"rc={r_zo.returncode} out={r_zo.stdout!r} err={r_zo.stderr!r}",
+            )
 
         # 7.6 `source` + script file execution `uush script.uush` + `--version` + `--help`
         script_file = os.path.join(tmp, "demo.uush")

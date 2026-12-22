@@ -286,7 +286,7 @@ pub const registry_cmdlets = [_]CmdletInfo{
     },
 };
 
-/// Unified Reflection Registry across all built-in modules (204 cmdlets across 17 modules).
+/// Unified Reflection Registry across all built-in modules (207 cmdlets across 17 modules).
 pub const all_cmdlet_lists = [_][]const CmdletInfo{
     &registry_cmdlets,
     &providers_sys.sys_cmdlets,
@@ -327,7 +327,7 @@ pub const module_names = [_][]const u8{
     "Uush.Ricing",
 };
 
-/// Unified TypeInfo catalog for `$_.` and `-Property` reflection & completion (107 types).
+/// Unified TypeInfo catalog for `$_.` and `-Property` reflection & completion (108 types).
 pub const all_type_infos = [_]*const TypeInfo{
     &cmdlet_type,
     &member_type,
@@ -436,6 +436,7 @@ pub const all_type_infos = [_]*const TypeInfo{
     &ricing.prompt_info_type,
     &ricing.hook_info_type,
     &ricing.user_alias_type,
+    &ricing.zoxide_entry_type,
 };
 
 pub fn findCmdlet(name: []const u8) ?*const CmdletInfo {
@@ -864,7 +865,9 @@ fn cmdGetLocation(ctx: *ExecContext) ![]const Value {
 
 fn cmdSetLocation(ctx: *ExecContext, args: []const Arg) ![]const Value {
     const target_raw = getParamValue(args, "Path", 'p') orelse firstPositional(args) orelse (ctx.environ.get("HOME") orelse "/");
-    const target = if (std.mem.eql(u8, target_raw, "~"))
+    const target = if (std.mem.eql(u8, target_raw, "-"))
+        ctx.environ.get("OLDPWD") orelse return error.OldPwdNotSet
+    else if (std.mem.eql(u8, target_raw, "~"))
         ctx.environ.get("HOME") orelse "/"
     else if (std.mem.startsWith(u8, target_raw, "~/"))
         try std.fmt.allocPrint(ctx.allocator, "{s}/{s}", .{ ctx.environ.get("HOME") orelse "/", target_raw[2..] })
@@ -1123,12 +1126,18 @@ test "unified reflection registry exposes 200 cmdlets with zero name/alias colli
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 204), total);
+    try std.testing.expectEqual(@as(usize, 207), total);
     try std.testing.expect(findCmdlet("Set-Prompt") != null);
     try std.testing.expect(findCmdlet("Set-Alias") != null);
     try std.testing.expect(findCmdlet("export") != null);
     try std.testing.expect(findCmdlet("unset") != null);
     try std.testing.expect(findCmdlet("Set-Hook") != null);
+    try std.testing.expect(findCmdlet("Invoke-Zoxide") != null);
+    try std.testing.expect(findCmdlet("z") != null);
+    try std.testing.expect(findCmdlet("Select-Zoxide") != null);
+    try std.testing.expect(findCmdlet("zi") != null);
+    try std.testing.expect(findCmdlet("Get-Zoxide") != null);
+    try std.testing.expect(findCmdlet("zq") != null);
     try std.testing.expect(findCmdlet("Get-HardwareInfo") != null);
     try std.testing.expect(findCmdlet("Get-Version") != null);
     try std.testing.expect(findCmdlet("Get-CimInstance") == null);

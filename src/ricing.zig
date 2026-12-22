@@ -51,10 +51,22 @@ pub const user_alias_type: TypeInfo = .{
     },
 };
 
+pub const zoxide_entry_type: TypeInfo = .{
+    .id = .zoxide_entry,
+    .name = "Linux.ZoxideEntry",
+    .summary = "Directory frecency entry tracked by zoxide.",
+    .default_props = &.{ "Score", "Path" },
+    .properties = &.{
+        .{ .name = "Score", .type_name = "Float64", .doc = "zoxide frecency rank score" },
+        .{ .name = "Path", .type_name = "String", .doc = "Directory path recorded in zoxide database" },
+    },
+};
+
 pub const ricing_type_infos = [_]*const TypeInfo{
     &prompt_info_type,
     &hook_info_type,
     &user_alias_type,
+    &zoxide_entry_type,
 };
 
 // --- Registered Ricing Cmdlets ---
@@ -167,6 +179,43 @@ pub const ricing_cmdlets = [_]CmdletInfo{
         .output_type = .custom,
         .example = "Get-Hook -Event ChPwd",
     },
+    .{
+        .verb = .Invoke,
+        .noun = "Zoxide",
+        .full_name = "Invoke-Zoxide",
+        .aliases = &.{"z"},
+        .summary = "Jumps to a frecent directory via zoxide (supports 'z', 'z -', local paths, and '-Interactive').",
+        .params = &.{
+            .{ .name = "Query", .short = 'q', .type_name = "String", .positional = 0, .doc = "Directory path, '-', or zoxide query keywords" },
+            .{ .name = "Interactive", .short = 'i', .type_name = "Switch", .doc = "Open interactive fzf picker via zoxide query -i" },
+        },
+        .output_type = .null_val,
+        .example = "z projects",
+    },
+    .{
+        .verb = .Select,
+        .noun = "Zoxide",
+        .full_name = "Select-Zoxide",
+        .aliases = &.{"zi"},
+        .summary = "Opens an interactive zoxide directory picker (fzf) and jumps to the selected path.",
+        .params = &.{
+            .{ .name = "Query", .short = 'q', .type_name = "String", .positional = 0, .doc = "Optional initial zoxide search filter" },
+        },
+        .output_type = .null_val,
+        .example = "zi",
+    },
+    .{
+        .verb = .Get,
+        .noun = "Zoxide",
+        .full_name = "Get-Zoxide",
+        .aliases = &.{"zq"},
+        .summary = "Queries zoxide directory frecency entries as typed Linux.ZoxideEntry objects.",
+        .params = &.{
+            .{ .name = "Query", .short = 'q', .type_name = "String", .positional = 0, .doc = "Optional zoxide filter keywords" },
+        },
+        .output_type = .zoxide_entry,
+        .example = "Get-Zoxide | Where-Object { $_.Score -gt 5 } | Select-Object -First 10",
+    },
 };
 
 // --- Prompt Engine ---
@@ -208,13 +257,21 @@ pub const PromptConfig = struct {
     osc7: bool = true,
     show_banner: bool = true,
     starship_available: bool = false,
+    zoxide_available: bool = false,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map) PromptConfig {
         _ = io;
+        var zoxide_enabled = isExecutableInPath(environ.get("PATH"), "zoxide");
+        if (environ.get("UUSH_NO_ZOXIDE")) |raw| {
+            if (raw.len > 0 and !std.ascii.eqlIgnoreCase(raw, "0") and !std.ascii.eqlIgnoreCase(raw, "false")) {
+                zoxide_enabled = false;
+            }
+        }
         var cfg: PromptConfig = .{
             .allocator = allocator,
             .starship_available = isExecutableInPath(environ.get("PATH"), "starship"),
+            .zoxide_available = zoxide_enabled,
         };
 
         if (environ.get("UUSH_PROMPT")) |raw_mode| {
@@ -988,6 +1045,224 @@ fn makeSingleSlice(allocator: std.mem.Allocator, val: Value) ![]const Value {
     return out;
 }
 
+// --- Native zoxide Integration ---
+
+pub fn trackZoxideDir(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ: *const std.process.Environ.Map,
+    path: []const u8,
+) void {
+    if (path.len == 0) return;
+    if (environ.get("UUSH_NO_ZOXIDE")) |raw| {
+        if (raw.len > 0 and !std.ascii.eqlIgnoreCase(raw, "0") and !std.ascii.eqlIgnoreCase(raw, "false")) return;
+    }
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ "zoxide", "add", "--", path },
+        .environ_map = environ,
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    }) catch return;
+    allocator.free(res.stdout);
+    allocator.free(res.stderr);
+}
+
+const ZoxideRow = struct {
+    score: f64,
+    path: []const u8,
+};
+
+pub fn parseZoxideScoreLine(line: []const u8) ?ZoxideRow {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const sep = std.mem.indexOfAny(u8, trimmed, " \t") orelse return null;
+    const score = std.fmt.parseFloat(f64, trimmed[0..sep]) catch return null;
+    const path = std.mem.trimStart(u8, trimmed[sep..], " \t");
+    if (path.len == 0) return null;
+    return .{ .score = score, .path = path };
+}
+
+fn expandHomePath(allocator: std.mem.Allocator, environ: *const std.process.Environ.Map, raw: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, raw, "~")) {
+        return environ.get("HOME") orelse "/";
+    }
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ environ.get("HOME") orelse "/", raw[2..] });
+    }
+    return raw;
+}
+
+fn collectZoxideQueryTerms(allocator: std.mem.Allocator, args: []const Arg) ![]const []const u8 {
+    var terms: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (args[i].kind == .param) {
+            if (std.ascii.eqlIgnoreCase(args[i].text, "Query") or std.ascii.eqlIgnoreCase(args[i].text, "q")) {
+                if (i + 1 < args.len and args[i + 1].kind != .param) {
+                    try terms.append(allocator, args[i + 1].text);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        try terms.append(allocator, args[i].text);
+    }
+    return terms.toOwnedSlice(allocator);
+}
+
+fn runZoxideInteractive(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ: *const std.process.Environ.Map,
+    terms: []const []const u8,
+) !?[]u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(allocator, &.{ "zoxide", "query", "-i" });
+    if (terms.len > 0) {
+        try argv.append(allocator, "--");
+        try argv.appendSlice(allocator, terms);
+    }
+
+    var child = std.process.spawn(io, .{
+        .argv = argv.items,
+        .environ_map = environ,
+        .stdin = .inherit,
+        .stdout = .pipe,
+        .stderr = .inherit,
+    }) catch return error.ZoxideNotFound;
+
+    var out: std.ArrayList(u8) = .empty;
+    if (child.stdout) |pipe_file| {
+        var buf: [1024]u8 = undefined;
+        while (true) {
+            const rc = std.os.linux.read(pipe_file.handle, &buf, buf.len);
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS or rc == 0) break;
+            try out.appendSlice(allocator, buf[0..rc]);
+            if (out.items.len >= 32 * 1024) break;
+        }
+    }
+
+    const term = try child.wait(io);
+    if (termToExitCode(term) != 0) {
+        out.deinit(allocator);
+        return null;
+    }
+
+    const trimmed = std.mem.trim(u8, out.items, " \t\r\n");
+    if (trimmed.len == 0) {
+        out.deinit(allocator);
+        return null;
+    }
+    const copy = try allocator.dupe(u8, trimmed);
+    out.deinit(allocator);
+    return copy;
+}
+
+fn cmdZoxideJump(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ: *const std.process.Environ.Map,
+    args: []const Arg,
+    force_interactive: bool,
+) ![]const Value {
+    const interactive = force_interactive or hasSwitch(args, "Interactive") or hasSwitch(args, "i");
+    const terms = try collectZoxideQueryTerms(allocator, args);
+
+    if (!interactive) {
+        if (terms.len == 0) {
+            const home = environ.get("HOME") orelse "/";
+            try std.process.setCurrentPath(io, home);
+            return &.{};
+        }
+        if (terms.len == 1 and std.mem.eql(u8, terms[0], "-")) {
+            const oldpwd = environ.get("OLDPWD") orelse return error.OldPwdNotSet;
+            try std.process.setCurrentPath(io, oldpwd);
+            return &.{};
+        }
+        if (terms.len == 1) {
+            const direct = try expandHomePath(allocator, environ, terms[0]);
+            if (std.process.setCurrentPath(io, direct)) |_| {
+                return &.{};
+            } else |_| {}
+        }
+    }
+
+    if (!isExecutableInPath(environ.get("PATH"), "zoxide")) {
+        return error.ZoxideNotFound;
+    }
+
+    if (interactive) {
+        if (try runZoxideInteractive(allocator, io, environ, terms)) |selected| {
+            try std.process.setCurrentPath(io, selected);
+        }
+        return &.{};
+    }
+
+    const cur_cwd = std.process.currentPathAlloc(io, allocator) catch "";
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(allocator, &.{ "zoxide", "query" });
+    if (cur_cwd.len > 0) {
+        try argv.appendSlice(allocator, &.{ "--exclude", cur_cwd });
+    }
+    try argv.append(allocator, "--");
+    try argv.appendSlice(allocator, terms);
+
+    const res = std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .environ_map = environ,
+        .stdout_limit = .limited(32 * 1024),
+        .stderr_limit = .limited(8 * 1024),
+    }) catch return error.ZoxideNotFound;
+
+    if (termToExitCode(res.term) != 0) {
+        return error.NoZoxideMatch;
+    }
+    const dest = std.mem.trim(u8, res.stdout, " \t\r\n");
+    if (dest.len == 0) return error.NoZoxideMatch;
+    try std.process.setCurrentPath(io, dest);
+    return &.{};
+}
+
+fn cmdGetZoxide(
+    allocator: std.mem.Allocator,
+    io: Io,
+    environ: *const std.process.Environ.Map,
+    args: []const Arg,
+) ![]const Value {
+    if (!isExecutableInPath(environ.get("PATH"), "zoxide")) {
+        return error.ZoxideNotFound;
+    }
+    const terms = try collectZoxideQueryTerms(allocator, args);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(allocator, &.{ "zoxide", "query", "-ls" });
+    if (terms.len > 0) {
+        try argv.append(allocator, "--");
+        try argv.appendSlice(allocator, terms);
+    }
+
+    const res = std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .environ_map = environ,
+        .stdout_limit = .limited(2 * 1024 * 1024),
+        .stderr_limit = .limited(8 * 1024),
+    }) catch return error.ZoxideNotFound;
+
+    if (termToExitCode(res.term) != 0) return &.{};
+
+    var rows: std.ArrayList(Value) = .empty;
+    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+    while (lines.next()) |line| {
+        const parsed = parseZoxideScoreLine(line) orelse continue;
+        const fields = try allocator.alloc(Field, 2);
+        fields[0] = .{ .name = "Score", .value = .{ .float_val = parsed.score } };
+        fields[1] = .{ .name = "Path", .value = .{ .string = try allocator.dupe(u8, parsed.path) } };
+        try rows.append(allocator, .{ .object = .{ .type_info = &zoxide_entry_type, .fields = fields } });
+    }
+    return try rows.toOwnedSlice(allocator);
+}
+
 // --- Cmdlet Execution Dispatcher ---
 
 pub fn execute(
@@ -1001,7 +1276,6 @@ pub fn execute(
     args: []const parser.Arg,
     input: []const types.Value,
 ) !?[]const types.Value {
-    _ = io;
     _ = input;
 
     if (std.ascii.eqlIgnoreCase(full_name, "Get-Prompt")) {
@@ -1111,6 +1385,18 @@ pub fn execute(
             }
         }
         return try rows.toOwnedSlice(allocator);
+    }
+
+    if (std.ascii.eqlIgnoreCase(full_name, "Invoke-Zoxide")) {
+        return try cmdZoxideJump(allocator, io, environ, args, false);
+    }
+
+    if (std.ascii.eqlIgnoreCase(full_name, "Select-Zoxide")) {
+        return try cmdZoxideJump(allocator, io, environ, args, true);
+    }
+
+    if (std.ascii.eqlIgnoreCase(full_name, "Get-Zoxide")) {
+        return try cmdGetZoxide(allocator, io, environ, args);
     }
 
     return null;
@@ -1386,4 +1672,74 @@ test "suggestCmdlet fuzzy typo suggestions" {
     try std.testing.expectEqualStrings("Set-Prompt", suggestCmdlet("set-promt", &lists).?);
     try std.testing.expect(suggestCmdlet("zzzzzzzz", &lists) == null);
     try std.testing.expect(suggestCmdlet("a", &lists) == null);
+}
+
+test "parseZoxideScoreLine parses score and paths with spaces" {
+    const r1 = parseZoxideScoreLine("  42.5 /home/user/AI_directory/uush\n").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 42.5), r1.score, 0.001);
+    try std.testing.expectEqualStrings("/home/user/AI_directory/uush", r1.path);
+
+    const r2 = parseZoxideScoreLine("12.0 /home/user/My Projects/stage3-forge").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 12.0), r2.score, 0.001);
+    try std.testing.expectEqualStrings("/home/user/My Projects/stage3-forge", r2.path);
+
+    try std.testing.expect(parseZoxideScoreLine("   ") == null);
+    try std.testing.expect(parseZoxideScoreLine("notanumber /tmp") == null);
+}
+
+test "Invoke-Zoxide and Get-Zoxide work with isolated _ZO_DATA_DIR when zoxide is installed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    try env.put("HOME", "/tmp");
+    if (!isExecutableInPath(env.get("PATH"), "zoxide")) return;
+
+    const orig_cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    defer std.process.setCurrentPath(std.testing.io, orig_cwd) catch {};
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "zo_db");
+    try tmp.dir.createDirPath(std.testing.io, "alpha_workspace/nested");
+
+    const tmp_abs = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const zo_dir = try std.fmt.allocPrint(a, "{s}/zo_db", .{tmp_abs});
+    const target_dir = try std.fmt.allocPrint(a, "{s}/alpha_workspace/nested", .{tmp_abs});
+    try env.put("_ZO_DATA_DIR", zo_dir);
+    try env.put("OLDPWD", orig_cwd);
+
+    // Seed zoxide database via trackZoxideDir
+    trackZoxideDir(a, std.testing.io, &env, target_dir);
+
+    var prompt_cfg = PromptConfig.init(a, std.testing.io, &env);
+    defer prompt_cfg.deinit();
+    var aliases = AliasStore.init(a);
+    defer aliases.deinit();
+    var hooks = HookStore.init(a);
+    defer hooks.deinit();
+
+    // Get-Zoxide returns typed Linux.ZoxideEntry rows
+    const entries = (try execute(a, std.testing.io, &env, &prompt_cfg, &aliases, &hooks, "Get-Zoxide", &.{}, &.{})).?;
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqual(types.TypeId.zoxide_entry, entries[0].object.type_info.id);
+    try std.testing.expectEqualStrings(target_dir, entries[0].object.getField("Path").?.string);
+    try std.testing.expect(entries[0].object.getField("Score").?.float_val > 0.0);
+
+    // Invoke-Zoxide jumps via fuzzy query (zoxide matches final component with final keyword)
+    const jump_args = [_]Arg{
+        .{ .kind = .word, .text = "alpha_workspace" },
+        .{ .kind = .word, .text = "nested" },
+    };
+    _ = try execute(a, std.testing.io, &env, &prompt_cfg, &aliases, &hooks, "Invoke-Zoxide", &jump_args, &.{});
+    const jumped_cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    try std.testing.expectEqualStrings(target_dir, jumped_cwd);
+
+    // `z -` jumps back to OLDPWD
+    const dash_args = [_]Arg{.{ .kind = .word, .text = "-" }};
+    _ = try execute(a, std.testing.io, &env, &prompt_cfg, &aliases, &hooks, "Invoke-Zoxide", &dash_args, &.{});
+    const back_cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    try std.testing.expectEqualStrings(orig_cwd, back_cwd);
 }

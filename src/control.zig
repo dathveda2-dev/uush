@@ -547,6 +547,9 @@ pub fn formatError(err: anyerror) []const u8 {
         error.OutOfMemory => "out of memory",
         error.WriteError => "write failed",
         error.SubstitutionTooDeep => "command substitution nested too deeply",
+        error.ZoxideNotFound => "zoxide not found in PATH (install zoxide to use z/zi/Get-Zoxide)",
+        error.NoZoxideMatch => "zoxide: no match found",
+        error.OldPwdNotSet => "OLDPWD not set",
         else => @errorName(err),
     };
 }

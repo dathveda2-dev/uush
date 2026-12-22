@@ -599,9 +599,18 @@ Custom object construction, sequences, size conversion, and diffs:
 .BR Get\-ShellStats .
 .TP
 .B Uush.Ricing
-Prompt customization, lifecycle hooks, aliases, and environment helpers:
+Prompt customization, native zoxide navigation, lifecycle hooks, aliases,
+and environment helpers:
 .BR Set\-Prompt ,
+.BR Get\-Prompt ,
+.BR Invoke\-Zoxide
+.RB ( z ),
+.BR Select\-Zoxide
+.RB ( zi ),
+.BR Get\-Zoxide
+.RB ( zq ),
 .BR Set\-Hook ,
+.BR Get\-Hook ,
 .BR Set\-Alias ,
 .BR Remove\-Alias ,
 .BR Set\-Env ,
@@ -717,7 +726,7 @@ Configure Starship, zoxide, and aliases in
 .nf
 # \(ti/.uushrc
 Set\-Prompt \-Starship
-Set\-Hook \-Event ChPwd \-Command \(aqzoxide add "$PWD"\(aq
+# z, zi, and Get\-Zoxide (zq) auto\-activate when zoxide is in $PATH
 Set\-Alias \-Name ll \-Value \(aqGet\-ChildItem \-Force\(aq
 Set\-Env \-Name EDITOR \-Value nvim
 .fi
