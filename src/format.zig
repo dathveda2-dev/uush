@@ -204,10 +204,15 @@ pub fn renderTableWithWidth(
 }
 
 fn isNumericColumnName(name: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(name, "Pid") or
+        std.ascii.eqlIgnoreCase(name, "PPid") or
+        std.ascii.eqlIgnoreCase(name, "LastPid"))
+    {
+        return true;
+    }
     const suffixes = [_][]const u8{
         "Bytes",
         "Percent",
-        "Pid",
         "Count",
         "Port",
         "Mtu",

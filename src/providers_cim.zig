@@ -30,7 +30,7 @@ pub const cim_instance_type: TypeInfo = .{
     .id = .cim_instance,
     .name = "Cim.Instance",
     .summary = "Live CIM/WMI instance materialized from Linux /proc, /sys, /etc, or providers_sys.",
-    .default_props = &.{ "ClassName", "Name", "Caption", "Vendor", "Model" },
+    .default_props = &.{},
     .properties = &.{
         .{ .name = "ClassName", .type_name = "String", .doc = "CIM/WMI class name for this instance" },
         .{ .name = "Name", .type_name = "String", .doc = "Instance name or identifier (class-dependent)" },
