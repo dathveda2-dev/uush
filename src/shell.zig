@@ -46,14 +46,13 @@ pub const Shell = struct {
         try writer.flush();
     }
 
-    pub fn printPrompt(self: *Shell, writer: *Io.Writer) !void {
-        const a = self.arena.allocator();
-        const cwd = std.process.currentPathAlloc(self.io, a) catch ".";
+    pub fn formatPrompt(self: *Shell, allocator: std.mem.Allocator) ![]const u8 {
+        const cwd = std.process.currentPathAlloc(self.io, allocator) catch ".";
         const base = std.fs.path.basename(cwd);
         const shown = if (base.len > 0) base else "/";
 
         if (self.use_color) {
-            try writer.print("{s}{s}uush{s} {s}{s}{s} {s}>{s} ", .{
+            return std.fmt.allocPrint(allocator, "{s}{s}uush{s} {s}{s}{s} {s}>{s} ", .{
                 format.Ansi.bold,
                 format.Ansi.uu_violet,
                 format.Ansi.reset,
@@ -63,9 +62,14 @@ pub const Shell = struct {
                 format.Ansi.uu_magenta,
                 format.Ansi.reset,
             });
-        } else {
-            try writer.print("uush {s}> ", .{shown});
         }
+        return std.fmt.allocPrint(allocator, "uush {s}> ", .{shown});
+    }
+
+    pub fn printPrompt(self: *Shell, writer: *Io.Writer) !void {
+        const a = self.arena.allocator();
+        const p = try self.formatPrompt(a);
+        try writer.writeAll(p);
         try writer.flush();
     }
 

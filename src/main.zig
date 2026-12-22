@@ -27,39 +27,46 @@ pub fn main(init: std.process.Init) !void {
 
     if (stdin_tty and stdout_tty) {
         try sh.printBanner(stdout);
-    }
+        var editor = uush.lineedit.LineEditor.init(alloc, io);
+        defer editor.deinit();
 
-    var stdin_buf: [4096]u8 = undefined;
-    var stdin_file_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
-    const stdin = &stdin_file_reader.interface;
+        while (true) {
+            const prompt_text = try sh.formatPrompt(sh.arena.allocator());
+            const line_opt = try editor.readLine(prompt_text, stdout, sh.use_color);
+            if (line_opt == null) break;
+            const line = line_opt.?;
+            defer alloc.free(line);
 
-    while (true) {
-        if (stdin_tty and stdout_tty) {
-            try sh.printPrompt(stdout);
-        }
-
-        const line = stdin.takeDelimiter('\n') catch |err| switch (err) {
-            error.StreamTooLong => {
-                std.debug.print("uush: input line too long\n", .{});
+            editor.addHistory(line);
+            const should_exit = sh.executeLine(line, stdout) catch |err| {
+                std.debug.print("uush: error: {s}\n", .{@errorName(err)});
+                sh.last_exit_code = 1;
                 continue;
-            },
-            error.ReadFailed => break,
-        };
-
-        if (line == null) {
-            if (stdin_tty and stdout_tty) {
-                try stdout.writeByte('\n');
-                try stdout.flush();
-            }
-            break;
+            };
+            if (should_exit) break;
         }
+    } else {
+        var stdin_buf: [4096]u8 = undefined;
+        var stdin_file_reader: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
+        const stdin = &stdin_file_reader.interface;
 
-        const should_exit = sh.executeLine(line.?, stdout) catch |err| {
-            std.debug.print("uush: error: {s}\n", .{@errorName(err)});
-            sh.last_exit_code = 1;
-            continue;
-        };
-        if (should_exit) break;
+        while (true) {
+            const line = stdin.takeDelimiter('\n') catch |err| switch (err) {
+                error.StreamTooLong => {
+                    std.debug.print("uush: input line too long\n", .{});
+                    continue;
+                },
+                error.ReadFailed => break,
+            };
+            if (line == null) break;
+
+            const should_exit = sh.executeLine(line.?, stdout) catch |err| {
+                std.debug.print("uush: error: {s}\n", .{@errorName(err)});
+                sh.last_exit_code = 1;
+                continue;
+            };
+            if (should_exit) break;
+        }
     }
 
     if (sh.last_exit_code != 0) {
