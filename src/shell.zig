@@ -36,12 +36,34 @@ pub const Shell = struct {
     }
 
     pub fn printBanner(self: *Shell, writer: *Io.Writer) !void {
+        const lines = [_][]const u8{
+            "uush (UU-Shell) v" ++ version ++ " - object-based Linux shell (Zig 0.17.1)",
+            "Check out source & releases at:",
+            "  " ++ repo_url,
+        };
         if (self.use_color) {
-            try writer.writeAll(format.Ansi.banner_bg);
-            try writer.print(" uush (UU-Shell) v{s} — object-based Linux shell (Zig 0.17.1) \n", .{version});
-            try writer.writeAll(" Check out source & releases at:                              \n");
-            try writer.print("   {s}                        \n", .{repo_url});
-            try writer.writeAll(format.Ansi.reset);
+            const term_cols = format.getTerminalCols() orelse 80;
+            var box_w: usize = 0;
+            for (lines) |l| {
+                const w = ux.visualWidth(l) + 2;
+                if (w > box_w) box_w = w;
+            }
+            if (box_w > term_cols) box_w = term_cols;
+
+            for (lines) |l| {
+                try writer.writeAll(format.Ansi.banner_bg);
+                if (box_w > 2) {
+                    try writer.writeByte(' ');
+                    const max_text = box_w - 2;
+                    const shown = if (l.len > max_text) l[0..max_text] else l;
+                    try writer.writeAll(shown);
+                    const vis = ux.visualWidth(shown);
+                    var pad: usize = 1 + vis;
+                    while (pad < box_w) : (pad += 1) try writer.writeByte(' ');
+                }
+                try writer.writeAll(format.Ansi.reset);
+                try writer.writeByte('\n');
+            }
             try writer.writeByte('\n');
         } else {
             try writer.print(

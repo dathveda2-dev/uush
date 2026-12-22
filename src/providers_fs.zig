@@ -11,6 +11,7 @@ const Arg = parser.Arg;
 
 pub const max_content_bytes: usize = 16 * 1024 * 1024;
 pub const max_recurse_depth: usize = 32;
+pub const default_dir_size_entry_limit: usize = 16384;
 
 // --- Reflected Type Descriptors ---
 
@@ -18,7 +19,7 @@ pub const file_item_type: TypeInfo = .{
     .id = .file_item,
     .name = "Linux.FileItem",
     .summary = "Filesystem entry metadata read via std.Io.Dir.",
-    .default_props = &.{ "Kind", "Name", "SizeBytes", "Path" },
+    .default_props = &.{ "Kind", "SizeBytes", "Name" },
     .properties = &.{
         .{ .name = "Kind", .type_name = "String", .doc = "Entry kind (file, directory, sym_link, ...)" },
         .{ .name = "Name", .type_name = "String", .doc = "Base name" },
@@ -68,6 +69,7 @@ pub const fs_cmdlets = [_]CmdletInfo{
             .{ .name = "Force", .type_name = "Switch", .doc = "Include hidden dotfiles" },
             .{ .name = "File", .type_name = "Switch", .doc = "Return only files" },
             .{ .name = "Directory", .type_name = "Switch", .doc = "Return only directories" },
+            .{ .name = "TotalSize", .type_name = "Switch", .doc = "Compute uncapped recursive directory size (disable 16384-entry cap)" },
         },
         .output_type = .file_item,
         .example = "Get-ChildItem -Path src -Filter *.zig -Recurse",
@@ -80,6 +82,7 @@ pub const fs_cmdlets = [_]CmdletInfo{
         .summary = "Gets metadata (including POSIX permissions) for a single file or directory.",
         .params = &.{
             .{ .name = "Path", .short = 'p', .type_name = "String", .required = true, .positional = 0, .doc = "Target file or directory path" },
+            .{ .name = "TotalSize", .type_name = "Switch", .doc = "Compute uncapped recursive directory size (disable 16384-entry cap)" },
         },
         .output_type = .file_item,
         .example = "Get-Item -Path build.zig | Format-List",
@@ -463,26 +466,188 @@ fn ensureParentDir(io: Io, path: []const u8) !void {
     }
 }
 
-fn statItemValue(allocator: std.mem.Allocator, io: Io, path: []const u8) !Value {
+fn isVirtualFsPath(path: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    const roots = [_][]const u8{ "/proc", "/sys", "/dev" };
+    for (roots) |root| {
+        if (std.mem.eql(u8, trimmed, root)) return true;
+        if (std.mem.startsWith(u8, trimmed, root) and trimmed.len > root.len and trimmed[root.len] == '/') return true;
+    }
+    return false;
+}
+
+/// Recursively sums regular file sizes inside `dir_path` without following symlinks.
+/// Deduplicates visited directory and file inodes to prevent loops and hardlink double-counting,
+/// skips virtual filesystems (`/proc`, `/sys`, `/dev`), and returns `null` if `entry_limit` is
+/// exceeded so callers fall back to directory metadata size instead of reporting a partial sum.
+fn computeDirSize(
+    allocator: std.mem.Allocator,
+    io: Io,
+    dir_path: []const u8,
+    entry_limit: ?usize,
+) ?u64 {
+    if (isVirtualFsPath(dir_path)) return null;
+
+    var visited_dirs = std.AutoHashMap(Io.File.INode, void).init(allocator);
+    defer visited_dirs.deinit();
+    var visited_files = std.AutoHashMap(Io.File.INode, void).init(allocator);
+    defer visited_files.deinit();
+
+    var stack: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (stack.items) |p| allocator.free(p);
+        stack.deinit(allocator);
+    }
+
+    const root_copy = allocator.dupe(u8, dir_path) catch return null;
+    stack.append(allocator, root_copy) catch {
+        allocator.free(root_copy);
+        return null;
+    };
+
+    var total: u64 = 0;
+    var seen_entries: usize = 0;
+
+    while (stack.pop()) |cur_path| {
+        defer allocator.free(cur_path);
+
+        if (isVirtualFsPath(cur_path)) continue;
+
+        var dir = Io.Dir.cwd().openDir(io, cur_path, .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch continue;
+        defer dir.close(io);
+
+        if (dir.stat(io)) |st| {
+            const gop = visited_dirs.getOrPut(st.inode) catch return null;
+            if (gop.found_existing) continue;
+        } else |_| {}
+
+        var it = dir.iterate();
+        while (true) {
+            const maybe_entry = it.next(io) catch break;
+            const entry = maybe_entry orelse break;
+
+            seen_entries += 1;
+            if (entry_limit) |limit| {
+                if (seen_entries > limit) return null;
+            }
+
+            switch (entry.kind) {
+                .file => {
+                    if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
+                        const gop = visited_files.getOrPut(st.inode) catch return null;
+                        if (!gop.found_existing) {
+                            total +|= st.size;
+                        }
+                    } else |_| {}
+                },
+                .directory => {
+                    const child_path = joinPath(allocator, cur_path, entry.name) catch return null;
+                    if (isVirtualFsPath(child_path)) {
+                        allocator.free(child_path);
+                        continue;
+                    }
+                    stack.append(allocator, child_path) catch {
+                        allocator.free(child_path);
+                        return null;
+                    };
+                },
+                .unknown => {
+                    if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
+                        if (st.kind == .file) {
+                            const gop = visited_files.getOrPut(st.inode) catch return null;
+                            if (!gop.found_existing) {
+                                total +|= st.size;
+                            }
+                        } else if (st.kind == .directory) {
+                            const child_path = joinPath(allocator, cur_path, entry.name) catch return null;
+                            if (isVirtualFsPath(child_path)) {
+                                allocator.free(child_path);
+                                continue;
+                            }
+                            stack.append(allocator, child_path) catch {
+                                allocator.free(child_path);
+                                return null;
+                            };
+                        }
+                    } else |_| {}
+                },
+                else => {},
+            }
+        }
+    }
+
+    return total;
+}
+
+fn statItemValue(allocator: std.mem.Allocator, io: Io, path: []const u8, entry_limit: ?usize) !Value {
     const st = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
     const perms = try formatPermissions(allocator, st.permissions);
     const base = std.fs.path.basename(std.mem.trimEnd(u8, path, "/"));
     const name = try allocator.dupe(u8, if (base.len > 0) base else path);
     const path_copy = try allocator.dupe(u8, path);
-    const size_bytes: u64 = if (st.kind == .file) st.size else 0;
+    const size_bytes: u64 = if (st.kind == .directory)
+        computeDirSize(allocator, io, path, entry_limit) orelse st.size
+    else
+        st.size;
     return makeFileItem(allocator, @tagName(st.kind), name, size_bytes, path_copy, perms);
 }
 
 // --- Cmdlet Implementations ---
 
+fn orderIgnoreCase(a: []const u8, b: []const u8) std.math.Order {
+    const min_len = @min(a.len, b.len);
+    for (a[0..min_len], b[0..min_len]) |ca, cb| {
+        const la = std.ascii.toLower(ca);
+        const lb = std.ascii.toLower(cb);
+        if (la != lb) return std.math.order(la, lb);
+    }
+    return std.math.order(a.len, b.len);
+}
+
+fn isDirItem(val: Value) bool {
+    if (val != .object) return false;
+    const k = val.object.getField("Kind") orelse return false;
+    return k == .string and std.ascii.eqlIgnoreCase(k.string, "directory");
+}
+
+fn fileItemSortKey(val: Value, by_path: bool) []const u8 {
+    if (val != .object) return "";
+    if (by_path) {
+        if (val.object.getField("Path")) |p| {
+            if (p == .string) return p.string;
+        }
+    }
+    if (val.object.getField("Name")) |n| {
+        if (n == .string) return n.string;
+    }
+    return "";
+}
+
+fn fileItemLessThan(by_path: bool, a: Value, b: Value) bool {
+    const a_dir = isDirItem(a);
+    const b_dir = isDirItem(b);
+    if (a_dir != b_dir) return a_dir;
+
+    const ka = fileItemSortKey(a, by_path);
+    const kb = fileItemSortKey(b, by_path);
+    const ci = orderIgnoreCase(ka, kb);
+    if (ci != .eq) return ci == .lt;
+    return std.mem.order(u8, ka, kb) == .lt;
+}
+
 fn cmdGetChildItem(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]const Value {
-    const switches = [_][]const u8{ "Recurse", "r", "Force", "File", "Directory" };
+    const switches = [_][]const u8{ "Recurse", "r", "Force", "File", "Directory", "TotalSize" };
     const path = getParamValue(args, "Path", 'p') orelse getPositional(args, 0, &switches) orelse ".";
     const filter = getParamValue(args, "Filter", 'f');
     const recurse = hasSwitch(args, "Recurse", 'r');
     const force = hasSwitch(args, "Force", null);
     const files_only = hasSwitch(args, "File", null);
     const dirs_only = hasSwitch(args, "Directory", null);
+    const total_size = hasSwitch(args, "TotalSize", null);
+    const entry_limit: ?usize = if (total_size) null else default_dir_size_entry_limit;
 
     const show_hidden = force or (if (filter) |f| isHiddenName(f) else false);
 
@@ -499,10 +664,12 @@ fn cmdGetChildItem(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]c
         show_hidden,
         files_only,
         dirs_only,
+        entry_limit,
         0,
         &visited,
         &out,
     );
+    std.mem.sort(Value, out.items, recurse, fileItemLessThan);
     return out.toOwnedSlice(allocator);
 }
 
@@ -515,6 +682,7 @@ fn walkDir(
     show_hidden: bool,
     files_only: bool,
     dirs_only: bool,
+    entry_limit: ?usize,
     depth: usize,
     visited: *std.AutoHashMap(Io.File.INode, void),
     out: *std.ArrayList(Value),
@@ -551,11 +719,19 @@ fn walkDir(
 
         if (matches_filter and kind_ok) {
             var size_bytes: u64 = 0;
-            if (entry.kind == .file) {
-                if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
+            if (entry.kind == .directory) {
+                if (computeDirSize(allocator, io, full_path, entry_limit)) |dir_size| {
+                    size_bytes = dir_size;
+                } else if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
                     size_bytes = st.size;
                 } else |_| {}
-            }
+            } else if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .directory) {
+                    size_bytes = computeDirSize(allocator, io, full_path, entry_limit) orelse st.size;
+                } else {
+                    size_bytes = st.size;
+                }
+            } else |_| {}
             const item = try makeFileItem(allocator, @tagName(entry.kind), name_copy, size_bytes, full_path, null);
             try out.append(allocator, item);
         }
@@ -571,6 +747,7 @@ fn walkDir(
                 show_hidden,
                 files_only,
                 dirs_only,
+                entry_limit,
                 depth + 1,
                 visited,
                 out,
@@ -583,11 +760,13 @@ fn walkDir(
 }
 
 fn cmdGetItem(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]const Value {
-    const switches = [_][]const u8{};
+    const switches = [_][]const u8{"TotalSize"};
     const path = getParamValue(args, "Path", 'p') orelse getPositional(args, 0, &switches) orelse return error.MissingParameter;
     if (path.len == 0) return error.MissingParameter;
+    const total_size = hasSwitch(args, "TotalSize", null);
+    const entry_limit: ?usize = if (total_size) null else default_dir_size_entry_limit;
 
-    const item = try statItemValue(allocator, io, path);
+    const item = try statItemValue(allocator, io, path, entry_limit);
     const out = try allocator.alloc(Value, 1);
     out[0] = item;
     return out;
@@ -840,7 +1019,7 @@ fn cmdNewItem(allocator: std.mem.Allocator, io: Io, invoked_name: []const u8, ar
         }
     }
 
-    const item = try statItemValue(allocator, io, path);
+    const item = try statItemValue(allocator, io, path, default_dir_size_entry_limit);
     const out = try allocator.alloc(Value, 1);
     out[0] = item;
     return out;
@@ -940,7 +1119,7 @@ fn cmdCopyItem(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]const
         });
     }
 
-    const item = try statItemValue(allocator, io, final_dst);
+    const item = try statItemValue(allocator, io, final_dst, default_dir_size_entry_limit);
     const out = try allocator.alloc(Value, 1);
     out[0] = item;
     return out;
@@ -973,7 +1152,7 @@ fn cmdMoveItem(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]const
         else => return err,
     };
 
-    const item = try statItemValue(allocator, io, final_dst);
+    const item = try statItemValue(allocator, io, final_dst, default_dir_size_entry_limit);
     const out = try allocator.alloc(Value, 1);
     out[0] = item;
     return out;
@@ -1400,4 +1579,146 @@ test "Non-existent path errors and unhandled cmdlet returns null" {
     // Unhandled cmdlet returns null
     const unhandled = try execute(a, io, "Get-Process", "Get-Process", &.{}, &.{});
     try std.testing.expect(unhandled == null);
+}
+
+test "Get-ChildItem and Get-Item compute recursive directory sizes safely" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmpRootPath(a, &tmp);
+
+    try tmp.dir.createDirPath(io, "sub/deep");
+    try tmp.dir.createDirPath(io, "empty");
+    // 10 bytes + 25 bytes = 35 bytes total inside "sub"
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/a.txt", .data = "0123456789" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/deep/b.txt", .data = "0123456789012345678901234" });
+
+    // Symlinks inside "sub" (cycle + symlink to sibling file) must not loop or double-count
+    try tmp.dir.symLink(io, "..", "sub/loop_dir", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "a.txt", "sub/link_to_a.txt", .{});
+
+    // Get-ChildItem reports exact recursive size for "sub" and 0 for "empty"
+    const items = (try execute(a, io, "ls", "Get-ChildItem", &.{
+        .{ .kind = .param, .text = "Path" },
+        .{ .kind = .word, .text = root },
+    }, &.{})).?;
+    const sub_item = findByName(items, "sub").?;
+    const empty_item = findByName(items, "empty").?;
+    try std.testing.expectEqual(@as(u64, 35), sub_item.object.getField("SizeBytes").?.uint_val);
+    try std.testing.expectEqual(@as(u64, 0), empty_item.object.getField("SizeBytes").?.uint_val);
+
+    // Get-Item on directory also reports exact recursive content size
+    const sub_path = try joinPath(a, root, "sub");
+    const sub_gi = (try execute(a, io, "gi", "Get-Item", &.{
+        .{ .kind = .word, .text = sub_path },
+    }, &.{})).?;
+    try std.testing.expectEqual(@as(u64, 35), sub_gi[0].object.getField("SizeBytes").?.uint_val);
+
+    // Get-Item with -TotalSize switch also succeeds with exact size
+    const sub_gi_total = (try execute(a, io, "gi", "Get-Item", &.{
+        .{ .kind = .param, .text = "TotalSize" },
+        .{ .kind = .word, .text = sub_path },
+    }, &.{})).?;
+    try std.testing.expectEqual(@as(u64, 35), sub_gi_total[0].object.getField("SizeBytes").?.uint_val);
+
+    // Get-ChildItem with -TotalSize switch reports exact size (and switch does not swallow positional path)
+    const total_items = (try execute(a, io, "ls", "Get-ChildItem", &.{
+        .{ .kind = .param, .text = "TotalSize" },
+        .{ .kind = .word, .text = root },
+    }, &.{})).?;
+    try std.testing.expectEqual(@as(u64, 35), findByName(total_items, "sub").?.object.getField("SizeBytes").?.uint_val);
+
+    // Entry cap returns null instead of partial sum; uncapped returns exact sum
+    try std.testing.expect(computeDirSize(a, io, sub_path, 2) == null);
+    try std.testing.expectEqual(@as(?u64, 35), computeDirSize(a, io, sub_path, null));
+
+    // Symlink entry itself shows its real link-target length (statFile with follow_symlinks = false)
+    const sub_children = (try execute(a, io, "ls", "Get-ChildItem", &.{
+        .{ .kind = .param, .text = "Path" },
+        .{ .kind = .word, .text = sub_path },
+    }, &.{})).?;
+    const sym_item = findByName(sub_children, "link_to_a.txt").?;
+    try std.testing.expectEqual(@as(u64, "a.txt".len), sym_item.object.getField("SizeBytes").?.uint_val);
+
+    // Virtual filesystem roots return null immediately
+    try std.testing.expect(computeDirSize(a, io, "/proc", null) == null);
+    try std.testing.expect(computeDirSize(a, io, "/sys", null) == null);
+    try std.testing.expect(computeDirSize(a, io, "/dev", null) == null);
+}
+
+test "Get-ChildItem default_props is Kind, SizeBytes, Name and sorts dirs before files case-insensitively" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    // Verify default_props ordering while Path and Permissions remain in reflected properties
+    try std.testing.expectEqual(@as(usize, 3), file_item_type.default_props.len);
+    try std.testing.expectEqualStrings("Kind", file_item_type.default_props[0]);
+    try std.testing.expectEqualStrings("SizeBytes", file_item_type.default_props[1]);
+    try std.testing.expectEqualStrings("Name", file_item_type.default_props[2]);
+
+    var has_path_prop = false;
+    var has_perms_prop = false;
+    for (file_item_type.properties) |prop| {
+        if (std.mem.eql(u8, prop.name, "Path")) has_path_prop = true;
+        if (std.mem.eql(u8, prop.name, "Permissions")) has_perms_prop = true;
+    }
+    try std.testing.expect(has_path_prop);
+    try std.testing.expect(has_perms_prop);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmpRootPath(a, &tmp);
+
+    try tmp.dir.createDirPath(io, "zeta");
+    try tmp.dir.createDirPath(io, "Alpha");
+    try tmp.dir.createDirPath(io, "mid");
+    try tmp.dir.writeFile(io, .{ .sub_path = "z_file.txt", .data = "1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Beta.txt", .data = "2" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "apple.txt", .data = "3" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Alpha/inner_a.txt", .data = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zeta/inner_z.txt", .data = "z" });
+
+    // Non-recursive: directories first (Alpha, mid, zeta), then files (apple.txt, Beta.txt, z_file.txt)
+    const items = (try execute(a, io, "ls", "Get-ChildItem", &.{
+        .{ .kind = .param, .text = "Path" },
+        .{ .kind = .word, .text = root },
+    }, &.{})).?;
+    const expected_names = [_][]const u8{ "Alpha", "mid", "zeta", "apple.txt", "Beta.txt", "z_file.txt" };
+    try std.testing.expectEqual(expected_names.len, items.len);
+    for (expected_names, items) |expected, item| {
+        const obj = item.object;
+        try std.testing.expectEqualStrings(expected, obj.getField("Name").?.string);
+        const expected_path = try joinPath(a, root, expected);
+        try std.testing.expectEqualStrings(expected_path, obj.getField("Path").?.string);
+    }
+
+    // Recursive: directories first sorted by Path, then files sorted by Path, Name stays basename
+    const rec_items = (try execute(a, io, "gci", "Get-ChildItem", &.{
+        .{ .kind = .param, .text = "Path" },
+        .{ .kind = .word, .text = root },
+        .{ .kind = .param, .text = "Recurse" },
+    }, &.{})).?;
+    const expected_rec = [_]struct { name: []const u8, rel_path: []const u8 }{
+        .{ .name = "Alpha", .rel_path = "Alpha" },
+        .{ .name = "mid", .rel_path = "mid" },
+        .{ .name = "zeta", .rel_path = "zeta" },
+        .{ .name = "inner_a.txt", .rel_path = "Alpha/inner_a.txt" },
+        .{ .name = "apple.txt", .rel_path = "apple.txt" },
+        .{ .name = "Beta.txt", .rel_path = "Beta.txt" },
+        .{ .name = "z_file.txt", .rel_path = "z_file.txt" },
+        .{ .name = "inner_z.txt", .rel_path = "zeta/inner_z.txt" },
+    };
+    try std.testing.expectEqual(expected_rec.len, rec_items.len);
+    for (expected_rec, rec_items) |expected, item| {
+        const obj = item.object;
+        try std.testing.expectEqualStrings(expected.name, obj.getField("Name").?.string);
+        const expected_path = try joinPath(a, root, expected.rel_path);
+        try std.testing.expectEqualStrings(expected_path, obj.getField("Path").?.string);
+    }
 }

@@ -17,5 +17,6 @@ test {
     _ = providers_fs;
     _ = lang;
     _ = cmdlets;
+    _ = format;
     _ = ux;
 }

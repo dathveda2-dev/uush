@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const types = @import("types.zig");
 
@@ -11,8 +12,26 @@ pub const Ansi = struct {
     pub const dim = "\x1b[2m";
     pub const uu_violet = "\x1b[38;5;141m"; // IC2 UU-Matter accent
     pub const uu_magenta = "\x1b[38;5;171m";
+    pub const green = "\x1b[32m";
+    pub const red = "\x1b[31m";
+    pub const cyan = "\x1b[36m";
     pub const banner_bg = "\x1b[48;5;252m\x1b[38;5;234m";
 };
+
+pub fn getTerminalCols() ?usize {
+    if (builtin.os.tag != .linux) return null;
+    var ws: std.posix.winsize = .{
+        .row = 0,
+        .col = 0,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    const rc = std.os.linux.ioctl(std.posix.STDOUT_FILENO, std.os.linux.T.IOCGWINSZ, @intFromPtr(&ws));
+    if (rc == 0 and ws.col > 0) {
+        return @as(usize, ws.col);
+    }
+    return null;
+}
 
 pub fn renderResult(
     allocator: std.mem.Allocator,
@@ -48,9 +67,45 @@ fn renderTable(
     selected_props: []const []const u8,
     use_color: bool,
 ) !void {
+    try renderTableWithWidth(allocator, writer, values, selected_props, use_color, getTerminalCols());
+}
+
+pub fn renderTableWithWidth(
+    allocator: std.mem.Allocator,
+    writer: *Io.Writer,
+    values: []const Value,
+    selected_props: []const []const u8,
+    use_color: bool,
+    max_cols: ?usize,
+) !void {
+    if (values.len == 0) return;
+
     const cols = try resolveColumns(allocator, values[0], selected_props);
+    if (cols.len == 0) return;
+
     const widths = try allocator.alloc(usize, cols.len);
-    for (cols, 0..) |c, i| widths[i] = c.len;
+    const right_align = try allocator.alloc(bool, cols.len);
+    for (cols, 0..) |col, c| {
+        widths[c] = displayWidth(col);
+        var has_non_null = false;
+        var all_numeric = true;
+        for (values) |val| {
+            const fv = if (val == .object)
+                (val.object.getField(col) orelse Value.null_val)
+            else
+                val;
+            switch (fv) {
+                .null_val => {},
+                .int_val, .uint_val, .float_val => has_non_null = true,
+                else => {
+                    has_non_null = true;
+                    all_numeric = false;
+                    break;
+                },
+            }
+        }
+        right_align[c] = isNumericColumnName(col) or (has_non_null and all_numeric);
+    }
 
     const rows = try allocator.alloc([]const []const u8, values.len);
     for (values, 0..) |val, r| {
@@ -64,15 +119,30 @@ fn renderTable(
                 break :blk try fv.formatValue(allocator);
             } else try val.formatValue(allocator);
             row[c] = cell;
-            if (cell.len > widths[c]) widths[c] = @min(cell.len, 64);
+            const cell_w = displayWidth(cell);
+            if (cell_w > widths[c]) widths[c] = cell_w;
         }
         rows[r] = row;
+    }
+
+    if (max_cols) |mc| {
+        const sep_total = if (cols.len > 1) 2 * (cols.len - 1) else 0;
+        const avail = mc -| sep_total;
+        shrinkWidthsToFit(widths, avail, 6);
+        shrinkWidthsToFit(widths, avail, 3);
+        if (sumWidths(widths) > avail) {
+            shrinkWidthsToFit(widths, avail, 1);
+        }
+    } else {
+        for (widths) |*w| {
+            w.* = @min(w.*, 64);
+        }
     }
 
     // Header
     if (use_color) try writer.writeAll(Ansi.bold ++ Ansi.uu_violet);
     for (cols, 0..) |col, c| {
-        try writePadded(writer, col, widths[c]);
+        try writeCell(writer, col, widths[c], right_align[c], c + 1 == cols.len, null);
         if (c + 1 < cols.len) try writer.writeAll("  ");
     }
     if (use_color) try writer.writeAll(Ansi.reset);
@@ -80,10 +150,24 @@ fn renderTable(
 
     // Separator
     if (use_color) try writer.writeAll(Ansi.dim);
+    const rule = if (use_color) "\xe2\x94\x80" else "-";
+    var sep_printed: usize = 0;
     for (widths, 0..) |w, c| {
+        if (c > 0) {
+            if (max_cols) |mc| {
+                if (sep_printed + 2 > mc) break;
+            }
+            try writer.writeAll("  ");
+            sep_printed += 2;
+        }
         var k: usize = 0;
-        while (k < w) : (k += 1) try writer.writeByte('-');
-        if (c + 1 < widths.len) try writer.writeAll("  ");
+        while (k < w) : (k += 1) {
+            if (max_cols) |mc| {
+                if (sep_printed >= mc) break;
+            }
+            try writer.writeAll(rule);
+            sep_printed += 1;
+        }
     }
     if (use_color) try writer.writeAll(Ansi.reset);
     try writer.writeByte('\n');
@@ -91,18 +175,137 @@ fn renderTable(
     // Rows
     for (rows) |row| {
         for (row, 0..) |cell, c| {
-            try writePadded(writer, cell, widths[c]);
+            const color = if (use_color) cellColor(cell) else null;
+            try writeCell(writer, cell, widths[c], right_align[c], c + 1 == row.len, color);
             if (c + 1 < row.len) try writer.writeAll("  ");
         }
         try writer.writeByte('\n');
     }
 }
 
-fn writePadded(writer: *Io.Writer, text: []const u8, width: usize) !void {
-    const shown = if (text.len > 64) text[0..64] else text;
-    try writer.writeAll(shown);
-    var i: usize = shown.len;
-    while (i < width) : (i += 1) try writer.writeByte(' ');
+fn isNumericColumnName(name: []const u8) bool {
+    const suffixes = [_][]const u8{
+        "Bytes",
+        "Percent",
+        "Pid",
+        "Count",
+        "Port",
+        "Mtu",
+        "Threads",
+        "LineNumber",
+        "Mbps",
+    };
+    for (suffixes) |suffix| {
+        if (std.ascii.endsWithIgnoreCase(name, suffix)) return true;
+    }
+    return false;
+}
+
+fn cellColor(cell: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(cell, "directory")) return Ansi.cyan;
+    if (std.ascii.eqlIgnoreCase(cell, "Running")) return Ansi.green;
+    if (std.ascii.eqlIgnoreCase(cell, "Stopped")) return Ansi.dim;
+    if (std.ascii.eqlIgnoreCase(cell, "Failed")) return Ansi.red;
+    return null;
+}
+
+fn sumWidths(widths: []const usize) usize {
+    var total: usize = 0;
+    for (widths) |w| total += w;
+    return total;
+}
+
+fn shrinkWidthsToFit(widths: []usize, avail: usize, min_col: usize) void {
+    while (sumWidths(widths) > avail) {
+        var widest_idx: ?usize = null;
+        var widest_val: usize = min_col;
+        for (widths, 0..) |w, i| {
+            if (w > widest_val) {
+                widest_val = w;
+                widest_idx = i;
+            }
+        }
+        if (widest_idx) |idx| {
+            widths[idx] -= 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn writeCell(
+    writer: *Io.Writer,
+    text: []const u8,
+    width: usize,
+    align_right: bool,
+    is_last: bool,
+    color: ?[]const u8,
+) !void {
+    const shown_len = @min(displayWidth(text), width);
+    const pad = width -| shown_len;
+
+    if (align_right and pad > 0) {
+        try writeSpaces(writer, pad);
+    }
+    if (color) |c| try writer.writeAll(c);
+    _ = try writeTruncated(writer, text, width);
+    if (color != null) try writer.writeAll(Ansi.reset);
+    if (!align_right and !is_last and pad > 0) {
+        try writeSpaces(writer, pad);
+    }
+}
+
+fn writeSpaces(writer: *Io.Writer, count: usize) !void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) try writer.writeByte(' ');
+}
+
+fn displayWidth(text: []const u8) usize {
+    var i: usize = 0;
+    var cols: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == '[') {
+            i += 2;
+            while (i < text.len) : (i += 1) {
+                const ch = text[i];
+                if (ch >= 0x40 and ch <= 0x7e) {
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        i = @min(i + seq_len, text.len);
+        cols += 1;
+    }
+    return cols;
+}
+
+fn writeTruncated(writer: *Io.Writer, text: []const u8, max_width: usize) !usize {
+    if (max_width == 0) return 0;
+    const dw = displayWidth(text);
+    if (dw <= max_width) {
+        try writer.writeAll(text);
+        return dw;
+    }
+    if (max_width == 1) {
+        try writer.writeAll("\xe2\x80\xa6");
+        return 1;
+    }
+
+    var i: usize = 0;
+    var used: usize = 0;
+    const keep = max_width - 1;
+    while (i < text.len and used < keep) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const end = @min(i + seq_len, text.len);
+        try writer.writeAll(text[i..end]);
+        i = end;
+        used += 1;
+    }
+    try writer.writeAll("\xe2\x80\xa6");
+    return used + 1;
 }
 
 fn renderList(
@@ -207,4 +410,229 @@ fn containsIgnoreCase(list: []const []const u8, needle: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(item, needle)) return true;
     }
     return false;
+}
+
+test "renderTableWithWidth fits strictly within 60 cols with no trailing spaces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const type_info = types.TypeInfo{
+        .id = .file_item,
+        .name = "FileItem",
+        .summary = "test",
+        .default_props = &.{ "Name", "Kind", "SizeBytes", "Path" },
+        .properties = &.{},
+    };
+    const long_a = "averylongfilename_alpha_0123456789_abcdefghijklmno";
+    const long_b = "averylongfilename_bravo_0123456789_abcdefghijklmno";
+    const long_c = "averylongpath_charlie___0123456789_abcdefghijklmno";
+    const long_d = "averylongdesc_delta_____0123456789_abcdefghijklmno";
+
+    const fields1 = [_]types.Field{
+        .{ .name = "Name", .value = .{ .string = long_a } },
+        .{ .name = "Kind", .value = .{ .string = long_b } },
+        .{ .name = "SizeBytes", .value = .{ .string = long_c } },
+        .{ .name = "Path", .value = .{ .string = long_d } },
+    };
+    const values = [_]Value{
+        .{ .object = .{ .type_info = &type_info, .fields = &fields1 } },
+    };
+
+    var aw: Io.Writer.Allocating = .init(a);
+    try renderTableWithWidth(a, &aw.writer, &values, &.{}, false, 60);
+    const out = aw.written();
+
+    var it = std.mem.splitScalar(u8, out, '\n');
+    var line_count: usize = 0;
+    var saw_ellipsis = false;
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        line_count += 1;
+        try std.testing.expect(displayWidth(line) <= 60);
+        try std.testing.expect(line[line.len - 1] != ' ');
+        if (std.mem.indexOf(u8, line, "\xe2\x80\xa6") != null) {
+            saw_ellipsis = true;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), line_count);
+    try std.testing.expect(saw_ellipsis);
+}
+
+test "renderTableWithWidth right-aligns SizeBytes and Pid" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const type_info = types.TypeInfo{
+        .id = .process,
+        .name = "Process",
+        .summary = "test",
+        .default_props = &.{ "Name", "Pid", "SizeBytes" },
+        .properties = &.{},
+    };
+    const f1 = [_]types.Field{
+        .{ .name = "Name", .value = .{ .string = "sh" } },
+        .{ .name = "Pid", .value = .{ .uint_val = 42 } },
+        .{ .name = "SizeBytes", .value = .{ .uint_val = 5 } },
+    };
+    const f2 = [_]types.Field{
+        .{ .name = "Name", .value = .{ .string = "uush" } },
+        .{ .name = "Pid", .value = .{ .uint_val = 12345 } },
+        .{ .name = "SizeBytes", .value = .{ .uint_val = 2048 } },
+    };
+    const values = [_]Value{
+        .{ .object = .{ .type_info = &type_info, .fields = &f1 } },
+        .{ .object = .{ .type_info = &type_info, .fields = &f2 } },
+    };
+
+    var aw: Io.Writer.Allocating = .init(a);
+    try renderTableWithWidth(a, &aw.writer, &values, &.{}, false, 80);
+    const out = aw.written();
+
+    var lines: [4][]const u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, out, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        lines[count] = line;
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), count);
+    try std.testing.expectEqualStrings("Name    Pid  SizeBytes", lines[0]);
+    try std.testing.expectEqualStrings("----  -----  ---------", lines[1]);
+    try std.testing.expectEqualStrings("sh       42        5 B", lines[2]);
+    try std.testing.expectEqualStrings("uush  12345    2.0 KiB", lines[3]);
+}
+
+test "renderTableWithWidth null preserves full values without truncating to 60" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const type_info = types.TypeInfo{
+        .id = .file_item,
+        .name = "FileItem",
+        .summary = "test",
+        .default_props = &.{ "Name", "Kind", "SizeBytes", "Path" },
+        .properties = &.{},
+    };
+    const long_a = "averylongfilename_alpha_0123456789_abcdefghijklmno"; // 50 chars
+    const long_b = "averylongfilename_bravo_0123456789_abcdefghijklmno";
+    const long_c = "averylongpath_charlie___0123456789_abcdefghijklmno";
+    const long_d = "averylongdesc_delta_____0123456789_abcdefghijklmno";
+
+    const fields = [_]types.Field{
+        .{ .name = "Name", .value = .{ .string = long_a } },
+        .{ .name = "Kind", .value = .{ .string = long_b } },
+        .{ .name = "SizeBytes", .value = .{ .string = long_c } },
+        .{ .name = "Path", .value = .{ .string = long_d } },
+    };
+    const values = [_]Value{
+        .{ .object = .{ .type_info = &type_info, .fields = &fields } },
+    };
+
+    var aw: Io.Writer.Allocating = .init(a);
+    try renderTableWithWidth(a, &aw.writer, &values, &.{}, false, null);
+    const out = aw.written();
+
+    try std.testing.expect(std.mem.indexOf(u8, out, long_a) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, long_b) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, long_c) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, long_d) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\xe2\x80\xa6") == null);
+}
+
+test "renderTableWithWidth color polish keeps visible width and colors status/kind" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const type_info = types.TypeInfo{
+        .id = .service,
+        .name = "Service",
+        .summary = "test",
+        .default_props = &.{ "Name", "Kind", "Status" },
+        .properties = &.{},
+    };
+    const f1 = [_]types.Field{
+        .{ .name = "Name", .value = .{ .string = "svc1" } },
+        .{ .name = "Kind", .value = .{ .string = "directory" } },
+        .{ .name = "Status", .value = .{ .string = "Running" } },
+    };
+    const f2 = [_]types.Field{
+        .{ .name = "Name", .value = .{ .string = "svc2" } },
+        .{ .name = "Kind", .value = .{ .string = "file" } },
+        .{ .name = "Status", .value = .{ .string = "Stopped" } },
+    };
+    const f3 = [_]types.Field{
+        .{ .name = "Name", .value = .{ .string = "svc3" } },
+        .{ .name = "Kind", .value = .{ .string = "unit" } },
+        .{ .name = "Status", .value = .{ .string = "Failed" } },
+    };
+    const values = [_]Value{
+        .{ .object = .{ .type_info = &type_info, .fields = &f1 } },
+        .{ .object = .{ .type_info = &type_info, .fields = &f2 } },
+        .{ .object = .{ .type_info = &type_info, .fields = &f3 } },
+    };
+
+    var aw: Io.Writer.Allocating = .init(a);
+    try renderTableWithWidth(a, &aw.writer, &values, &.{}, true, 60);
+    const out = aw.written();
+
+    try std.testing.expect(std.mem.indexOf(u8, out, Ansi.uu_violet) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\xe2\x94\x80") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, Ansi.cyan ++ "directory" ++ Ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, Ansi.green ++ "Running" ++ Ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, Ansi.dim ++ "Stopped" ++ Ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, Ansi.red ++ "Failed" ++ Ansi.reset) != null);
+
+    var it = std.mem.splitScalar(u8, out, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        try std.testing.expect(displayWidth(line) <= 60);
+        try std.testing.expect(line[line.len - 1] != ' ');
+    }
+}
+
+test "renderTableWithWidth strips trailing spaces even on wider last column" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const type_info = types.TypeInfo{
+        .id = .file_item,
+        .name = "FileItem",
+        .summary = "test",
+        .default_props = &.{ "Name", "Note" },
+        .properties = &.{},
+    };
+    const f1 = [_]types.Field{
+        .{ .name = "Name", .value = .{ .string = "a" } },
+        .{ .name = "Note", .value = .{ .string = "hi" } },
+    };
+    const f2 = [_]types.Field{
+        .{ .name = "Name", .value = .{ .string = "b" } },
+        .{ .name = "Note", .value = .{ .string = "a much longer note" } },
+    };
+    const values = [_]Value{
+        .{ .object = .{ .type_info = &type_info, .fields = &f1 } },
+        .{ .object = .{ .type_info = &type_info, .fields = &f2 } },
+    };
+
+    var aw: Io.Writer.Allocating = .init(a);
+    try renderTableWithWidth(a, &aw.writer, &values, &.{}, false, 80);
+    const out = aw.written();
+
+    var it = std.mem.splitScalar(u8, out, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        try std.testing.expect(line[line.len - 1] != ' ');
+    }
+}
+
+test "getTerminalCols compiles and returns null or positive width" {
+    if (getTerminalCols()) |cols| {
+        try std.testing.expect(cols > 0);
+    }
 }

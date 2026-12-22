@@ -7,14 +7,18 @@ uush end-to-end QA gauntlet:
   4. Real PTY Interactive Tests (prompt protection on 50x Backspace, Tab completion on cmdlets,
      -Params, $_.Properties, Ctrl+C recovery, Ctrl+D clean exit)
 """
+import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 UUSH = os.environ.get("UUSH_BIN", "/home/weird/AI_directory/uush/zig-out/bin/uush")
@@ -274,6 +278,26 @@ $nums | Measure-Object | ConvertTo-Json
             r_cd.returncode == 0 and tmp in r_cd.stdout and home in r_cd.stdout,
             f"out={r_cd.stdout}",
         )
+
+        # 2.7 Directory sizes: Get-ChildItem and Get-Item compute real recursive sizes (not 0 B!)
+        r_dir = run_c("Get-ChildItem | Where-Object { $_.Name -eq 'src' } | ConvertTo-Json")
+        src_items = json.loads(r_dir.stdout) if r_dir.returncode == 0 and r_dir.stdout.strip() else []
+        check(
+            "Get-ChildItem reports real recursive SizeBytes for `src/` (> 100 KiB)",
+            r_dir.returncode == 0 and len(src_items) == 1 and src_items[0].get("SizeBytes", 0) > 100 * 1024,
+            f"out={r_dir.stdout} err={r_dir.stderr}",
+        )
+
+        # 2.8 `Get-ChildItem /` completes quickly without hanging on /proc /sys /dev
+        t0 = time.time()
+        r_root = run_c("Get-ChildItem / | ConvertTo-Json")
+        dt = time.time() - t0
+        root_items = json.loads(r_root.stdout) if r_root.returncode == 0 and r_root.stdout.strip() else []
+        check(
+            f"Get-ChildItem / finishes quickly ({dt:.2f}s < 3.0s) skipping virtual FS",
+            r_root.returncode == 0 and len(root_items) > 5 and dt < 3.0,
+            f"rc={r_root.returncode} dt={dt:.2f}s count={len(root_items)} err={r_root.stderr}",
+        )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -388,8 +412,10 @@ def read_pty(fd, timeout=0.6):
 
 
 def test_pty_interactive():
-    print("\n=== 4. LIVE PTY INTERACTIVE TESTS (Raw Mode, Prompt Protection, Tab Completion) ===")
+    print("\n=== 4. LIVE PTY INTERACTIVE TESTS (Raw Mode, Prompt Protection, Tab Completion, TIOCGWINSZ) ===")
     master_fd, slave_fd = pty.openpty()
+    # Set a realistic narrow 60-column x 24-row PTY to test TIOCGWINSZ table fitting!
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 60, 0, 0))
     proc = subprocess.Popen(
         [UUSH],
         stdin=slave_fd,
@@ -457,6 +483,19 @@ def test_pty_interactive():
         )
         os.write(master_fd, b"\x03")
         _ = read_pty(master_fd, timeout=0.4)
+
+        # 4.5b Narrow 60-col PTY table fit check on wide `Get-Command` (no line exceeds 60 cols!)
+        os.write(master_fd, b"Get-Command | Select-Object -First 5\r")
+        out_tbl = read_pty(master_fd, timeout=1.0)
+        ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+        plain_lines = [ansi_re.sub("", ln.rstrip("\r").split("\r")[-1]) for ln in out_tbl.split("\n")]
+        table_lines = [ln for ln in plain_lines if ln.strip() and not ln.startswith("uush ")]
+        max_len = max((len(ln) for ln in table_lines), default=0)
+        check(
+            f"Narrow 60-col PTY `Get-Command` shrinks cleanly to <= 60 cols (max={max_len})",
+            "Verb" in out_tbl and "…" in out_tbl and max_len <= 60 and len(table_lines) >= 5,
+            f"max_len={max_len} lines={table_lines[:8]!r}",
+        )
 
         # 4.6 Ctrl+D on empty line exits cleanly with rc=0
         os.write(master_fd, b"\x04")
