@@ -15,14 +15,16 @@ uush> Get-Service -Name sshd | Get-Member
 uush> Get-NetAdapter | Where-Object { $_.State -eq "Up" }
 ```
 
-## Build & Test
+## Build & Test (`zig-unchained`)
 
-Requires **Zig 0.16.0+**.
+Requires **Zig 0.17.1+**.
 
 ```sh
-zig build
+zig build -Doptimize=ReleaseFast
 zig build test
 ```
+
+Release builds use our `zig-unchained` flags: `.cpu_model = .native`, `exe.lto = .full`, `.single_threaded = true`, `.strip = true`, and `.omit_frame_pointer = true`.
 
 ## Status
 

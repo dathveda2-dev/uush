@@ -52,9 +52,11 @@ flowchart TD
     Exec --> Renderer["TTY Renderer (Table / List / JSON / Raw)"]
 ```
 
-### Memory & Performance Model (Zig-Native)
-- **Single-threaded / event-aware core** for built-in cmdlet pipelines (no spawning subshells per pipe stage).
-- **Per-command `ArenaAllocator`:** Short-lived object allocations created during a pipeline stage are freed in bulk when the stage drains or the prompt returns.
+### Memory & Performance Model (`zig-unchained` / Zig 0.17.1)
+- **Toolchain & release flags:** Built with **Zig `0.17.1`** using `ReleaseFast`, `.cpu_model = .native`, `exe.lto = .full`, `.single_threaded = true`, `.strip = true`, and `.omit_frame_pointer = true`.
+- **Single-threaded core** for built-in cmdlet pipelines (no spawning subshells per pipe stage, no lock overhead).
+- **Per-command `ArenaAllocator` (`reset(.retain_capacity)`):** Short-lived object allocations created during a pipeline stage are reset in bulk when the stage drains or the prompt returns, reusing warm pages with zero allocator churn.
+- **Direct syscalls & SIMD:** Bare-metal Linux syscalls (`std.os.linux`, `/proc`, `/sys`, Netlink, D-Bus) plus `@Vector` / AVX2 scanning where hot (lexing, filtering, string matching, table width calculation).
 - **Lazy iterator pipelines:** Commands pull/push one `Value` (or small batch) at a time so `Get-ChildItem / -Recurse | Where-Object ... | Select-Object -First 10` stops immediately without buffering the whole filesystem.
 
 ---
