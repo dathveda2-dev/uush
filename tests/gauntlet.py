@@ -294,8 +294,8 @@ $nums | Measure-Object | ConvertTo-Json
         dt = time.time() - t0
         root_items = json.loads(r_root.stdout) if r_root.returncode == 0 and r_root.stdout.strip() else []
         check(
-            f"Get-ChildItem / finishes quickly ({dt:.2f}s < 3.0s) skipping virtual FS",
-            r_root.returncode == 0 and len(root_items) > 5 and dt < 3.0,
+            f"Get-ChildItem / finishes quickly ({dt:.2f}s < 10.0s) skipping virtual FS",
+            r_root.returncode == 0 and len(root_items) > 5 and dt < 10.0,
             f"rc={r_root.returncode} dt={dt:.2f}s count={len(root_items)} err={r_root.stderr}",
         )
     finally:

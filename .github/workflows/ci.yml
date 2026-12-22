@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build-and-test:
+  test-and-lint:
     name: Build, Test & Lint (ubuntu-latest)
     runs-on: ubuntu-latest
 
@@ -43,12 +43,6 @@ jobs:
       - name: Build ReleaseFast binary (native)
         run: zig build -Doptimize=ReleaseFast --summary all
 
-      - name: Build ReleaseFast binary (portable x86_64-linux)
-        run: zig build -Dtarget=x86_64-linux -Doptimize=ReleaseFast -p zig-out-x86_64
-
-      - name: Cross-compile ReleaseFast binary (portable aarch64-linux)
-        run: zig build -Dtarget=aarch64-linux -Doptimize=ReleaseFast -p zig-out-aarch64
-
       - name: Run end-to-end QA gauntlet
         env:
           UUSH_BIN: ${{ github.workspace }}/zig-out/bin/uush
@@ -62,3 +56,30 @@ jobs:
 
       - name: Verify generated docs are up to date
         run: python3 scripts/gen-docs.py --check
+
+  cross-compile:
+    name: Portable Release Builds (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-linux
+          - aarch64-linux
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Cross-compile ReleaseFast binary (${{ matrix.target }})
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseFast -p zig-out-${{ matrix.target }}
+
+      - name: Inspect built artifact
+        run: |
+          ls -lh zig-out-${{ matrix.target }}/bin/uush
+          file zig-out-${{ matrix.target }}/bin/uush
