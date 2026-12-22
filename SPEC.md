@@ -1,8 +1,10 @@
-# `uush` — UU-Shell Architecture & Technical Specification
+# `uush` — UU-Shell Original Design Specification (v0.6.0 Status)
 
 > *"Like UU-Matter from IC2: universal, shapeless data that materializes into any object on your system."*
 
-`uush` (4 characters, pronounced *oo-shell*) is a Linux-native, **object-based, self-describing shell** written in **Zig**. Instead of copying Nushell (untyped JSON-like pipelines) or Bash (raw byte streams), `uush` brings **PowerShell's introspection model** directly to Linux: uniform `Verb-Noun` commands, live reflection (`Get-Command`, `Get-Member`, `Get-Help`), typed parameter binding, and direct kernel/D-Bus object providers—while staying fast, tiny, and interoperable with standard POSIX binaries.
+> **Status (`v0.6.0`):** This document preserves the original design specification for `uush`. For the **current implemented architecture**, see [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md). For the **live auto-generated reference of all 204 cmdlets across 17 modules**, see [`docs/CMDLETS.md`](./docs/CMDLETS.md). For prompt/hook/terminal customization, see [`docs/RICING.md`](./docs/RICING.md). For an objective comparison with Bash/Zsh, Nushell, and PowerShell, see [`docs/COMPARISON.md`](./docs/COMPARISON.md).
+
+`uush` (4 characters, pronounced *oo-shell*) is a Linux-native, **object-based, self-describing shell** written in **Zig**. Instead of raw byte streams or heavyweight managed runtimes, `uush` adopts a discoverable **reflection & object-pipeline model** (`Verb-Noun` cmdlets, `-Param` flags, `$_` filter blocks, `Get-Command`, `Get-Member`, `Get-Help`) built directly on Linux kernel/userspace interfaces—while staying fast, tiny, and interoperable with standard POSIX binaries. It is a **Linux-native object shell**, not a Windows `.ps1` emulator.
 
 ---
 
@@ -187,7 +189,7 @@ uush> Get-NetAdapter | Where-Object { $_.State -eq "Up" }
 - **Networking (`netlink`)**: Direct `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG`) → `Get-NetAdapter`, `Get-NetRoute`, `Get-NetConnection` (no scraping `ip`/`ss`).
 - **Devices (`sysfs` / `udev`)**: `/sys/class`, `/sys/block`, `uevent` → `Get-Device`, `Get-Disk`, `Get-Mount`.
 
-### Phase 3: D-Bus Auto-Reflection (Linux's WMI)
+### Phase 3: D-Bus Auto-Reflection *(Deferred / Post-v0.6.0)*
 - Connect directly to the system and session D-Bus sockets.
 - Parse standard `org.freedesktop.DBus.Introspectable.Introspect` XML.
 - Dynamically register types, properties, and methods for **systemd**, **NetworkManager**, **UDisks2**, **BlueZ**, **PipeWire/WirePlumber**, and XDG Portals.
@@ -231,19 +233,24 @@ If you fork or build on top of an existing Zig shell, evaluate these boundaries 
 
 ---
 
-## 10. MVP Roadmap
+## 10. MVP Roadmap & Implemented Status
 
-1. **Milestone 0 — Foundation:** Evaluate/fork target Zig shell base (or minimal REPL), verify build/test loop, add `ArenaAllocator` per command.
-2. **Milestone 1 — Reflection Core:** Implement `TypeInfo`, `Value`, `ObjectRef`, `CmdletInfo`, and the `Reflection Registry`. Ship `Get-Command`, `Get-Member`, `Get-Help`, `Select-Object`, `Where-Object`, `Sort-Object`, and `Format-Table`.
-3. **Milestone 2 — Native OS Providers:** Ship `Get-Item`, `Get-ChildItem`, `Get-Process`, `Stop-Process`, `Get-Env` using direct syscalls and `/proc`. Add smart tab-completion from the registry.
-4. **Milestone 3 — System Introspection:** Add Netlink networking cmdlets (`Get-NetAdapter`, `Get-NetConnection`) and the D-Bus XML auto-reflector (`Get-Service`, `Restart-Service`, `Get-DbusObject`).
-5. **Milestone 4 — Module Ecosystem:** Extract distro-specific providers (`portage`/`apt`/`pacman`, containers) into loadable modules and add CLI flag specs for common external tools.
+### Implemented Status (`v0.6.0`)
+- **Shipped:** Core shell & line editor (`src/ux.zig`), control flow (`&&`, `||`, `;`, `$(...)`, `>`/`>>`), unified Reflection Registry (**204 cmdlets**, **17 modules**, **258 aliases**, **107 `TypeInfo` schemas**), `O(depth)` streaming `Get-ChildItem -Recurse`, direct Linux providers (`/proc`, `/sys`, `statfs(2)`, `AF_NETLINK`, OpenRC/systemd, Portage/dpkg/pacman/Flatpak, ELF, BLAKE3), and full ricing support (Starship, Oh-My-Posh, zoxide, OSC 7/133). See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) and [`docs/CMDLETS.md`](./docs/CMDLETS.md).
+- **Deferred / Future ideas:** Dynamic D-Bus XML auto-reflection, container Unix socket streaming, and loadable external module ABIs remain post-`v0.6.0` exploration items.
+
+### MVP Roadmap (Historical)
+1. **Milestone 0 — Foundation:** Evaluate/fork target Zig shell base (or minimal REPL), verify build/test loop, add `ArenaAllocator` per command. *(Done)*
+2. **Milestone 1 — Reflection Core:** Implement `TypeInfo`, `Value`, `ObjectRef`, `CmdletInfo`, and the `Reflection Registry`. Ship `Get-Command`, `Get-Member`, `Get-Help`, `Select-Object`, `Where-Object`, `Sort-Object`, and `Format-Table`. *(Done)*
+3. **Milestone 2 — Native OS Providers:** Ship `Get-Item`, `Get-ChildItem`, `Get-Process`, `Stop-Process`, `Get-Env` using direct syscalls and `/proc`. Add smart tab-completion from the registry. *(Done)*
+4. **Milestone 3 — System Introspection:** Add Netlink networking cmdlets (`Get-NetAdapter`, `Get-NetConnection`) and system/service introspection (`Get-Service`, `Restart-Service`, kernel/hardware/dev providers). *(Done; D-Bus XML auto-reflector deferred)*
+5. **Milestone 4 — Module Ecosystem:** Organize providers into 17 built-in modules with automated collision/type-coverage audits and add ricing/shell integration (`Uush.Ricing`). *(Done; dynamic ABI loading deferred)*
 
 ---
 
 ## 11. Locked Design Decisions
 
 1. **Base shell:** Built from scratch in pure Zig (clean typed object pipeline + `Reflection Registry` from line 1, no byte-stream shell fork to fight).
-2. **Expression/script syntax:** **PowerShell syntax** — `Verb-Noun`, `-Param`, `{ ... }` script blocks, `$_` pipeline variable, PowerShell comparison/logical operators (`-eq`, `-ne`, `-gt`, `-ge`, `-lt`, `-le`, `-like`, `-match`, `-and`, `-or`, `-not`), unit literals (`500MB`, `4KB`), and `$var.Prop` / `$var.Method()`.
+2. **Expression/script syntax:** **Object-pipeline ergonomics** — `Verb-Noun`, `-Param`, `{ ... }` script blocks, `$_` pipeline variable, `-eq`/`-ne`/`-gt`/`-ge`/`-lt`/`-le`/`-like`/`-match`/`-and`/`-or`/`-not` operators, byte-size literals (`500MB`, `4KB`), and `$var.Prop` access, paired with familiar Linux shell control flow (`&&`, `||`, `;`, `$(...)`, `>`/`>>`).
 3. **Type strictness (default proposal):** Strict parameter binding at runtime using `CmdletInfo` schemas with explicit unit/literal coercions (`500MB`, `"42"` → `int`), for deterministic errors.
 4. **Module loading (default proposal):** Compile-time Zig modules for MVP (zero overhead, single static binary); optional dynamic ABI later once the core settles.

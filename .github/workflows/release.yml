@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Portable Linux Releases
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="dev-$(git rev-parse --short HEAD)"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & package portable x86_64-linux and aarch64-linux tarballs
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          for TARGET in x86_64-linux aarch64-linux; do
+            STAGE="stage-${TARGET}"
+            PKG_DIR="uush-${VERSION}-${TARGET}"
+            ARCHIVE="${PKG_DIR}.tar.gz"
+            rm -rf "${STAGE}" "${PKG_DIR}"
+            zig build -Dtarget="${TARGET}" -Doptimize=ReleaseFast -p "${STAGE}"
+            mkdir -p "${PKG_DIR}/bin" "${PKG_DIR}/share/man/man1" "${PKG_DIR}/examples"
+            install -Dm755 "${STAGE}/bin/uush" "${PKG_DIR}/bin/uush"
+            install -Dm644 "${STAGE}/share/man/man1/uush.1" "${PKG_DIR}/share/man/man1/uush.1"
+            install -Dm644 README.md "${PKG_DIR}/README.md"
+            install -Dm644 LICENSE "${PKG_DIR}/LICENSE"
+            install -Dm644 examples/uushrc.example "${PKG_DIR}/examples/uushrc.example"
+            tar -czf "dist/${ARCHIVE}" "${PKG_DIR}"
+            rm -rf "${STAGE}" "${PKG_DIR}"
+          done
+          (cd dist && sha256sum uush-*.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: uush-${{ steps.meta.outputs.version }}-linux-releases
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*

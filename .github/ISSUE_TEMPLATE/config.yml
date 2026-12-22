@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Cmdlet Reference (docs/CMDLETS.md)
+    url: https://github.com/dathveda2-dev/uush/blob/main/docs/CMDLETS.md
+    about: Browse all reflected Linux-native cmdlets, aliases, parameters, and output types.
+  - name: Ricing & Prompt Guide (docs/RICING.md)
+    url: https://github.com/dathveda2-dev/uush/blob/main/docs/RICING.md
+    about: Configure Starship, Oh-My-Posh, zoxide hooks, aliases, and OSC 7/133 integration.
+  - name: Security Vulnerability Reporting
+    url: https://github.com/dathveda2-dev/uush/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Security Advisories.

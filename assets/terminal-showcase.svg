@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 520" width="920" height="520" role="img" aria-label="uush interactive Linux terminal session showcase">
+  <title>uush — Interactive Terminal Session</title>
+  <defs>
+    <clipPath id="win-clip">
+      <rect x="0.5" y="0.5" width="919" height="519" rx="12" ry="12"/>
+    </clipPath>
+  </defs>
+
+  <!-- Window frame (Wayland / Kitty obsidian surface, no fake traffic lights) -->
+  <g clip-path="url(#win-clip)">
+    <rect x="0" y="0" width="920" height="520" fill="#0F111A"/>
+
+    <!-- Top title bar -->
+    <rect x="0" y="0" width="920" height="38" fill="#161826"/>
+    <line x1="0" y1="38.5" x2="920" y2="38.5" stroke="#27273A" stroke-width="1"/>
+
+    <!-- Minimal inline 16x16 uush mark -->
+    <g transform="translate(18 11) scale(0.125)" shape-rendering="geometricPrecision">
+  <polygon fill="#7C3AED" points="15.5,36.0 59.5,10.6 59.5,31.4 33.5,46.4 33.5,81.6 59.5,96.6 59.5,117.4 15.5,92.0"/>
+  <polygon fill="#8B5CF6" points="15.5,36.0 59.5,10.6 59.5,31.4 33.5,46.4"/>
+  <polygon fill="#6D28D9" points="15.5,92.0 59.5,117.4 59.5,96.6 33.5,81.6"/>
+  <polygon fill="#A855F7" points="68.5,10.6 112.5,36.0 112.5,54.2 68.5,28.8"/>
+  <polygon fill="#8B5CF6" points="68.5,117.4 112.5,92.0 112.5,73.8 68.5,99.2"/>
+  <polygon fill="#C026D3" points="50.0,47.5 66.5,37.4 112.5,64.0 66.5,90.6 50.0,80.5 78.5,64.0"/>
+  <polygon fill="#D946EF" points="50.0,47.5 66.5,37.4 112.5,64.0 78.5,64.0"/>
+    </g>
+
+    <!-- Title & right-aligned version status pill -->
+    <text x="42" y="23.5" font-family="'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" fill="#CBD5E1" xml:space="preserve">uush — ~/projects/uush</text>
+    <rect x="734" y="9" width="168" height="20" rx="10" fill="#1F1B33" stroke="#3B2F63" stroke-width="1"/>
+    <text x="818" y="23" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="500" fill="#C4B5FD">v0.6.0 · zig 0.17.1</text>
+
+    <!-- Terminal content -->
+    <g font-family="'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.8" xml:space="preserve">
+      <!-- Prompt 1: Starship-style context + Get-Process pipeline -->
+      <text x="28" y="64"><tspan fill="#67E8F9" font-weight="600">~/projects/uush</tspan><tspan fill="#94A3B8"> </tspan><tspan fill="#C084FC">main</tspan></text>
+      <text x="28" y="84"><tspan fill="#E879F9" font-weight="700">❯</tspan><tspan fill="#E2E8F0"> </tspan><tspan fill="#A78BFA" font-weight="600">Get-Process</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#A78BFA" font-weight="600">Sort-Object</tspan><tspan fill="#67E8F9"> -Property</tspan><tspan fill="#E2E8F0"> MemoryBytes</tspan><tspan fill="#67E8F9"> -Descending</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#A78BFA" font-weight="600">Select-Object</tspan><tspan fill="#67E8F9"> -First</tspan><tspan fill="#6EE7B7"> 4</tspan></text>
+
+      <!-- Table 1: Process table -->
+      <text x="28" y="110" fill="#A78BFA" font-weight="700"> Pid  Name          State         MemoryBytes  Threads  CmdLine</text>
+      <text x="28" y="126" fill="#4C4F69">────  ────────────  ────────────  ───────────  ───────  ────────────────────────</text>
+      <text x="28" y="145"><tspan fill="#6EE7B7">7158</tspan><tspan fill="#E2E8F0">  firefox       </tspan><tspan fill="#94A3B8">S (sleeping)</tspan><tspan fill="#6EE7B7">    674.4 MiB</tspan><tspan fill="#6EE7B7">       20</tspan><tspan fill="#E2E8F0">  firefox --wayland</tspan></text>
+      <text x="28" y="164"><tspan fill="#6EE7B7">3054</tspan><tspan fill="#E2E8F0">  quickshell    </tspan><tspan fill="#94A3B8">S (sleeping)</tspan><tspan fill="#6EE7B7">    274.8 MiB</tspan><tspan fill="#6EE7B7">       27</tspan><tspan fill="#E2E8F0">  quickshell</tspan></text>
+      <text x="28" y="183"><tspan fill="#6EE7B7">3000</tspan><tspan fill="#E2E8F0">  Hyprland      </tspan><tspan fill="#94A3B8">S (sleeping)</tspan><tspan fill="#6EE7B7">    182.3 MiB</tspan><tspan fill="#6EE7B7">       25</tspan><tspan fill="#E2E8F0">  Hyprland --watchdog-fd 4</tspan></text>
+      <text x="28" y="202"><tspan fill="#6EE7B7">6895</tspan><tspan fill="#E2E8F0">  kitty         </tspan><tspan fill="#94A3B8">S (sleeping)</tspan><tspan fill="#6EE7B7">    178.5 MiB</tspan><tspan fill="#6EE7B7">       15</tspan><tspan fill="#E2E8F0">  kitty</tspan></text>
+
+      <!-- Prompt 2: Get-ElfInfo | Format-List -->
+      <text x="28" y="233"><tspan fill="#E879F9" font-weight="700">❯</tspan><tspan fill="#E2E8F0"> </tspan><tspan fill="#A78BFA" font-weight="600">Get-ElfInfo</tspan><tspan fill="#E2E8F0"> zig-out/bin/uush</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#A78BFA" font-weight="600">Format-List</tspan></text>
+
+      <text x="28" y="257"><tspan fill="#94A3B8">Path       :</tspan><tspan fill="#E2E8F0"> zig-out/bin/uush</tspan></text>
+      <text x="28" y="275"><tspan fill="#94A3B8">Class      :</tspan><tspan fill="#A78BFA"> ELF64</tspan></text>
+      <text x="28" y="293"><tspan fill="#94A3B8">Endian     :</tspan><tspan fill="#E2E8F0"> LE</tspan></text>
+      <text x="28" y="311"><tspan fill="#94A3B8">Type       :</tspan><tspan fill="#E2E8F0"> EXEC</tspan></text>
+      <text x="28" y="329"><tspan fill="#94A3B8">Machine    :</tspan><tspan fill="#67E8F9"> x86_64</tspan></text>
+      <text x="28" y="347"><tspan fill="#94A3B8">EntryPoint :</tspan><tspan fill="#6EE7B7"> 0x1051b50</tspan></text>
+      <text x="28" y="365"><tspan fill="#94A3B8">Sections   :</tspan><tspan fill="#6EE7B7"> 11</tspan></text>
+
+      <!-- Prompt 3: Get-ChildItem pipeline -->
+      <text x="28" y="396"><tspan fill="#E879F9" font-weight="700">❯</tspan><tspan fill="#E2E8F0"> </tspan><tspan fill="#A78BFA" font-weight="600">Get-ChildItem</tspan><tspan fill="#E2E8F0"> src</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#A78BFA" font-weight="600">Sort-Object</tspan><tspan fill="#67E8F9"> -Property</tspan><tspan fill="#E2E8F0"> SizeBytes</tspan><tspan fill="#67E8F9"> -Descending</tspan><tspan fill="#64748B"> | </tspan><tspan fill="#A78BFA" font-weight="600">Select-Object</tspan><tspan fill="#67E8F9"> -First</tspan><tspan fill="#6EE7B7"> 3</tspan></text>
+
+      <!-- Table 3: Largest Zig source files -->
+      <text x="28" y="422" fill="#A78BFA" font-weight="700">Kind  SizeBytes  Name</text>
+      <text x="28" y="438" fill="#4C4F69">────  ─────────  ───────────────────</text>
+      <text x="28" y="457"><tspan fill="#94A3B8">file</tspan><tspan fill="#6EE7B7">   84.6 KiB</tspan><tspan fill="#E2E8F0">  providers_admin.zig</tspan></text>
+      <text x="28" y="476"><tspan fill="#94A3B8">file</tspan><tspan fill="#6EE7B7">   80.0 KiB</tspan><tspan fill="#E2E8F0">  ux.zig</tspan></text>
+      <text x="28" y="495"><tspan fill="#94A3B8">file</tspan><tspan fill="#6EE7B7">   77.6 KiB</tspan><tspan fill="#E2E8F0">  providers_fs.zig</tspan></text>
+    </g>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="0.5" y="0.5" width="919" height="519" rx="12" ry="12" fill="none" stroke="#27273A" stroke-width="1"/>
+</svg>

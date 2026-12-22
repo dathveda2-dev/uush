@@ -397,7 +397,7 @@ fn readVirtualFile(allocator: std.mem.Allocator, io: Io, path: []const u8, max_b
 fn pathExists(allocator: std.mem.Allocator, path: []const u8) bool {
     const path_z = allocator.dupeSentinel(u8, path, 0) catch return false;
     defer allocator.free(path_z);
-    const rc = linux.syscall2(.access, @intFromPtr(path_z.ptr), 0);
+    const rc = linux.faccessat(linux.AT.FDCWD, path_z, 0, 0);
     return linux.errno(rc) == .SUCCESS;
 }
 

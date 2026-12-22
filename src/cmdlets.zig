@@ -195,7 +195,7 @@ pub const registry_cmdlets = [_]CmdletInfo{
         .noun = "Object",
         .full_name = "Where-Object",
         .aliases = &.{ "where", "?" },
-        .summary = "Filters pipeline objects using a PowerShell script block.",
+        .summary = "Filters pipeline objects using a typed predicate block.",
         .params = &.{
             .{ .name = "FilterScript", .type_name = "ScriptBlock", .required = true, .positional = 0, .doc = "Filter like { $_.MemoryBytes -gt 50MB }" },
         },

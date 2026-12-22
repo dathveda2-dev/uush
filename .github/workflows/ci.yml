@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Build, Test & Lint (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install manpage lint & rendering tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mandoc groff-base
+
+      - name: Run Zig unit tests
+        run: zig build test --summary all
+
+      - name: Build ReleaseFast binary (native)
+        run: zig build -Doptimize=ReleaseFast --summary all
+
+      - name: Build ReleaseFast binary (portable x86_64-linux)
+        run: zig build -Dtarget=x86_64-linux -Doptimize=ReleaseFast -p zig-out-x86_64
+
+      - name: Cross-compile ReleaseFast binary (portable aarch64-linux)
+        run: zig build -Dtarget=aarch64-linux -Doptimize=ReleaseFast -p zig-out-aarch64
+
+      - name: Run end-to-end QA gauntlet
+        env:
+          UUSH_BIN: ${{ github.workspace }}/zig-out/bin/uush
+        run: python3 tests/gauntlet.py
+
+      - name: Lint manpage
+        run: mandoc -T lint man/uush.1
+
+      - name: Validate install.sh syntax
+        run: bash -n install.sh
+
+      - name: Verify generated docs are up to date
+        run: python3 scripts/gen-docs.py --check

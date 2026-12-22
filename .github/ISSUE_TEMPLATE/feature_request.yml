@@ -1,0 +1,48 @@
+name: Feature request
+description: Propose a new Linux-native cmdlet, shell ergonomics improvement, or ricing feature.
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: `uush` is a **Linux-native object shell**, not a Windows `.ps1` emulator. Proposals should fit Linux kernel/userspace semantics and `Verb-Noun` reflection conventions.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - New cmdlet / provider
+        - Existing cmdlet behavior
+        - Shell syntax & pipelines
+        - Ricing / prompt / terminal integration
+        - Performance & memory
+        - Documentation / packaging
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What task is currently difficult or unsupported?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design / example usage
+      description: Sketch the cmdlet name, parameters, emitted object fields, or syntax.
+      placeholder: |
+        Get-Example -Name foo | Where-Object { $_.Active -eq $true }
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any existing cmdlets, POSIX tools, or workarounds you tried.

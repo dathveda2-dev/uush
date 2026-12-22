@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 200" width="880" height="200" role="img" aria-label="uush — Linux-Native Object Shell (light theme)">
+  <title>uush — Linux-Native Object Shell (light theme)</title>
+  <!-- Geometric UU-Matter emblem (112x112 optical box) -->
+  <g transform="translate(55 44) scale(0.875)" shape-rendering="geometricPrecision">
+  <polygon fill="#6D28D9" points="15.5,36.0 59.5,10.6 59.5,31.4 33.5,46.4 33.5,81.6 59.5,96.6 59.5,117.4 15.5,92.0"/>
+  <polygon fill="#7C3AED" points="15.5,36.0 59.5,10.6 59.5,31.4 33.5,46.4"/>
+  <polygon fill="#5B21B6" points="15.5,92.0 59.5,117.4 59.5,96.6 33.5,81.6"/>
+  <polygon fill="#9333EA" points="68.5,10.6 112.5,36.0 112.5,54.2 68.5,28.8"/>
+  <polygon fill="#7C3AED" points="68.5,117.4 112.5,92.0 112.5,73.8 68.5,99.2"/>
+  <polygon fill="#A21CAF" points="50.0,47.5 66.5,37.4 112.5,64.0 66.5,90.6 50.0,80.5 78.5,64.0"/>
+  <polygon fill="#C026D3" points="50.0,47.5 66.5,37.4 112.5,64.0 78.5,64.0"/>
+  </g>
+
+  <!-- Minimal architectural hairline divider -->
+  <line x1="192" y1="54" x2="192" y2="146" stroke="#CBD5E1" stroke-width="1"/>
+
+  <!-- Typographic lockup -->
+  <g transform="translate(228 0)">
+    <text x="0" y="96" font-family="'Inter', 'Geist', 'Liberation Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="60" font-weight="700" letter-spacing="4.5" fill="#0F172A">uush<tspan fill="#A21CAF" letter-spacing="0" dx="2">.</tspan></text>
+
+    <text x="2" y="129" font-family="'Inter', 'Geist', 'Liberation Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="19.5" font-weight="600" letter-spacing="0.4" fill="#7C3AED">Linux-Native Object Shell</text>
+
+    <!-- Quiet Rams structural rule with violet anchor -->
+    <line x1="2" y1="143" x2="584" y2="143" stroke="#DDD6FE" stroke-width="1"/>
+    <line x1="2" y1="143" x2="54" y2="143" stroke="#7C3AED" stroke-width="2"/>
+
+    <text x="2" y="165" font-family="'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="0.05" fill="#475569">204 Reflected Cmdlets · 1.8 ms Startup · Zig 0.17.1 · Starship &amp; zoxide Ready</text>
+  </g>
+</svg>

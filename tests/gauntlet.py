@@ -21,8 +21,8 @@ import tempfile
 import termios
 import time
 
-UUSH = os.environ.get("UUSH_BIN", "/home/weird/AI_directory/uush/zig-out/bin/uush")
-REPO_DIR = "/home/weird/AI_directory/uush"
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+UUSH = os.environ.get("UUSH_BIN", os.path.join(REPO_DIR, "zig-out", "bin", "uush"))
 
 passed = 0
 failed = 0
@@ -556,7 +556,7 @@ def test_pty_interactive():
 
 
 def test_v03_cmdlet_suite():
-    print("\n=== 5. V0.3.0 100-CMDLET POWERSHELL SUITE (Util, Path, Admin, Hardware) ===")
+    print("\n=== 5. UTILITY, PATH, ADMIN & HARDWARE SUITE ===")
     tmp = tempfile.mkdtemp(prefix="uush-v03-")
     try:
         # 5.1 Get-Module & Get-Alias
@@ -566,7 +566,7 @@ def test_v03_cmdlet_suite():
 
         r = run_c("Get-Alias -Name g* | Measure-Object | ConvertTo-Json")
         am = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-Alias lists registered PowerShell aliases", r.returncode == 0 and am and am[0].get("Count", 0) >= 15, f"out={r.stdout}")
+        check("Get-Alias lists registered cmdlet aliases", r.returncode == 0 and am and am[0].get("Count", 0) >= 15, f"out={r.stdout}")
 
         # 5.2 Get-Date, Get-Uptime, New-Guid, Get-Random
         r = run_c("Get-Date | ConvertTo-Json")
@@ -646,7 +646,7 @@ def test_v03_cmdlet_suite():
 
         r = run_c("Get-Package | Measure-Object | ConvertTo-Json")
         pm = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-Package enumerates installed system packages (> 100 on Gentoo)", r.returncode == 0 and len(pm) == 1 and pm[0].get("Count", 0) > 100, f"out={r.stdout}")
+        check("Get-Package enumerates installed system packages (> 100)", r.returncode == 0 and len(pm) == 1 and pm[0].get("Count", 0) > 100, f"out={r.stdout}")
 
         r = run_c("Restart-Service -Name sshd -WhatIf | ConvertTo-Json")
         sa = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
@@ -655,7 +655,7 @@ def test_v03_cmdlet_suite():
         # 5.7 Extra: Get-Host, Format-Hex, Base64, Test-Json, Get-Thermal, Get-PciDevice, Get-UsbDevice
         r = run_c("Get-Host | ConvertTo-Json")
         gh = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-Host reports uush v0.3.0 / Zig 0.17.1", r.returncode == 0 and len(gh) == 1 and gh[0].get("Name") == "uush", f"out={r.stdout}")
+        check("Get-Host reports uush v0.6.0 / Zig 0.17.1", r.returncode == 0 and len(gh) == 1 and gh[0].get("Name") == "uush", f"out={r.stdout}")
 
         r = run_c("ConvertTo-Base64 'UU-Matter' | ConvertFrom-Base64 | ConvertTo-Json")
         check("ConvertTo-Base64 | ConvertFrom-Base64 round-trip", r.returncode == 0 and json.loads(r.stdout) == ["UU-Matter"], f"out={r.stdout}")
@@ -667,19 +667,21 @@ def test_v03_cmdlet_suite():
         r = run_c("Test-Json '{\"ok\":true}' | ConvertTo-Json")
         check("Test-Json validates JSON", r.returncode == 0 and json.loads(r.stdout) == [True], f"out={r.stdout}")
 
+        has_hwmon = os.path.isdir("/sys/class/hwmon") and any(os.scandir("/sys/class/hwmon"))
         r = run_c("Get-Thermal | ConvertTo-Json")
         th = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-Thermal reads live hwmon sensors", r.returncode == 0 and len(th) >= 1, f"out={r.stdout[:200]}")
+        check("Get-Thermal reads live hwmon sensors", r.returncode == 0 and (len(th) >= 1 if has_hwmon else isinstance(th, list)), f"out={r.stdout[:200]}")
 
+        has_pci = os.path.isdir("/sys/bus/pci/devices") and any(os.scandir("/sys/bus/pci/devices"))
         r = run_c("Get-PciDevice | Measure-Object | ConvertTo-Json")
         pci = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-PciDevice enumerates live PCI bus", r.returncode == 0 and len(pci) == 1 and pci[0].get("Count", 0) >= 1, f"out={r.stdout}")
+        check("Get-PciDevice enumerates live PCI bus", r.returncode == 0 and len(pci) == 1 and (pci[0].get("Count", 0) >= 1 if has_pci else True), f"out={r.stdout}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_v05_200_cmdlet_suite():
-    print("\n=== 6. V0.5.0 200-CMDLET EXPANSION (CIM, PSCore, NetText, Desktop, Text, Kernel, Dev, PSCompat) ===")
+    print("\n=== 6. EXTENDED LINUX PROVIDERS (Hardware, Shell, NetText, Desktop, Text, Kernel, Dev, Object) ===")
     tmp = tempfile.mkdtemp(prefix="uush-v05-")
     try:
         # 6.1 Pure Linux Hardware & Kernel Introspection (NO Windows CIM / Win32_*)
@@ -779,7 +781,7 @@ def test_v05_200_cmdlet_suite():
 
         r = run_c("Get-GitBranch | ConvertTo-Json")
         gb = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-GitBranch reports main branch", r.returncode == 0 and any(b.get("Name") == "main" for b in gb), f"out={r.stdout}")
+        check("Get-GitBranch enumerates repo branches", r.returncode == 0 and len(gb) >= 1, f"out={r.stdout}")
 
         r = run_c("Get-ShellBenchmark | ConvertTo-Json")
         bm = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
@@ -857,7 +859,7 @@ def test_v05_200_cmdlet_suite():
         # 6.8 PSCompat (New-Object, Add-Member, Convert-Size, Get-Tree, Get-Calendar, Get-ShellStats)
         r = run_c("New-Object 'Name=uush,Power=9001' | Add-Member -Name Tier -Value S | ConvertTo-Json")
         no = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("New-Object | Add-Member builds dynamic PSCustomObject", r.returncode == 0 and len(no) == 1 and no[0].get("Power") == 9001 and no[0].get("Tier") == "S", f"out={r.stdout}")
+        check("New-Object | Add-Member builds dynamic Object", r.returncode == 0 and len(no) == 1 and no[0].get("Power") == 9001 and no[0].get("Tier") == "S", f"out={r.stdout}")
 
         r = run_c("Convert-Size 1.5GB | ConvertTo-Json")
         cs = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []

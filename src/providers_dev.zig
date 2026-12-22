@@ -530,11 +530,9 @@ fn readHeadBytes(io: Io, path: []const u8, buf: []u8) !struct { n: usize, size: 
 }
 
 fn isExecutableFile(allocator: std.mem.Allocator, full_path: []const u8) bool {
-    const path_z = allocator.alloc(u8, full_path.len + 1) catch return false;
+    const path_z = allocator.dupeSentinel(u8, full_path, 0) catch return false;
     defer allocator.free(path_z);
-    @memcpy(path_z[0..full_path.len], full_path);
-    path_z[full_path.len] = 0;
-    const rc = linux.syscall2(.access, @intFromPtr(path_z.ptr), 1); // X_OK = 1
+    const rc = linux.faccessat(linux.AT.FDCWD, path_z, 1, 0); // X_OK = 1
     return linux.errno(rc) == .SUCCESS;
 }
 

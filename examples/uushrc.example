@@ -1,0 +1,63 @@
+# ~/.uushrc — Starter configuration for uush (UU-Shell)
+#
+# Copy this file to ~/.uushrc (or ~/.config/uush/init.uush).
+# Reload changes live inside an active uush session with:
+#   source ~/.uushrc
+# Start uush without loading rc files with:
+#   uush --no-rc
+
+# ---------------------------------------------------------------------------
+# Prompt Engine & Terminal Integration
+# ---------------------------------------------------------------------------
+# Auto-detect Starship on color terminals (falls back to builtin prompt),
+# and enable OSC 133 semantic prompt marks + OSC 7 cwd notifications
+# (supported by Kitty, Ghostty, WezTerm, Alacritty, Foot, and Konsole).
+Set-Prompt -Auto -Osc133 on -Osc7 on
+
+# Explicitly force Starship (with optional right prompt):
+# Set-Prompt -Starship -RightCommand starship -Osc133 on -Osc7 on
+
+# Use Oh-My-Posh with a custom theme file:
+# Set-Prompt -OhMyPosh -Config ~/.config/oh-my-posh/theme.omp.json
+
+# Use the compact builtin uush prompt without the startup banner:
+# Set-Prompt -Builtin -Banner off
+
+# Use a custom prompt command ({status}, {duration}, {cols}, {cwd}):
+# Set-Prompt -Command 'printf "[{status}:{cols}:{cwd}] "'
+# Set-Prompt -RightCommand 'printf "{duration}ms"'
+
+# ---------------------------------------------------------------------------
+# Lifecycle Hooks (PreCmd, ChPwd, PreExec)
+# ---------------------------------------------------------------------------
+# Track visited directories with zoxide whenever you run `cd`:
+# Set-Hook -Event ChPwd -Command 'zoxide add "$PWD"'
+
+# Example PreCmd hook:
+# Set-Hook -Event PreCmd -Command 'printf "\033]0;uush: %s\007" "$PWD"'
+
+# Example PreExec hook:
+# Set-Hook -Event PreExec -Command 'Write-Verbose "running command"'
+
+# ---------------------------------------------------------------------------
+# Environment Variables (`export` / `Set-Env`, `unset` / `Remove-Env`)
+# ---------------------------------------------------------------------------
+export EDITOR=nvim
+export PAGER=less
+# Set-Env -Name MANPAGER -Value 'less -R'
+# export UUSH_NO_BANNER=1
+
+# ---------------------------------------------------------------------------
+# User Aliases (`alias` / `Set-Alias`, `unalias` / `Remove-Alias`)
+# ---------------------------------------------------------------------------
+alias ll='Get-ChildItem -Force'
+alias la='Get-ChildItem -Force'
+alias gs='Get-GitStatus'
+alias gl='Get-GitLog -Count 15'
+alias ports='Get-Port | Sort-Object -Property Port'
+alias sys='Get-SystemInfo | Format-List'
+alias hw='Get-HardwareInfo | Format-List'
+alias procs='Get-Process | Sort-Object -Property MemoryBytes -Descending | Select-Object -First 15'
+
+# Alternative cmdlet syntax:
+# Set-Alias -Name topmem -Value 'Get-Process | Sort-Object -Property MemoryBytes -Descending | Select-Object -First 10'

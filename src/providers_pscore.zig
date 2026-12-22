@@ -20,11 +20,11 @@ const Arg = parser.Arg;
 pub const verb_info_type: TypeInfo = .{
     .id = .verb_info,
     .name = "Uush.VerbInfo",
-    .summary = "Approved PowerShell verb and count of registered uush cmdlets using it.",
+    .summary = "Approved cmdlet verb and count of registered uush cmdlets using it.",
     .default_props = &.{ "Verb", "Group", "CmdletCount" },
     .properties = &.{
         .{ .name = "Verb", .type_name = "String", .doc = "Approved verb name" },
-        .{ .name = "Group", .type_name = "String", .doc = "PowerShell-style verb category group" },
+        .{ .name = "Group", .type_name = "String", .doc = "Verb category group" },
         .{ .name = "CmdletCount", .type_name = "UInt64", .doc = "Number of registered cmdlets with this verb" },
     },
 };
@@ -186,7 +186,7 @@ pub const pscore_cmdlets = [_]types.CmdletInfo{
         .noun = "Custom",
         .full_name = "Format-Custom",
         .aliases = &.{"fc"},
-        .summary = "Formats pipeline objects as an indented PowerShell-style class/tree view.",
+        .summary = "Formats pipeline objects as an indented typed class/tree view.",
         .params = &.{},
         .output_type = .string,
         .example = "Get-Process | Select-Object -First 2 | Format-Custom",
