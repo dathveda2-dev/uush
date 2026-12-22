@@ -9,7 +9,7 @@ const lang = @import("lang.zig");
 const ux = @import("ux.zig");
 const format = @import("format.zig");
 
-pub const version = "0.3.0";
+pub const version = "0.5.0";
 pub const repo_url = "https://github.com/dathveda2-dev/uush";
 
 pub const Shell = struct {
@@ -290,6 +290,7 @@ pub const Shell = struct {
             .environ = self.environ,
             .vars = &self.vars,
             .loc_stack = &self.loc_stack,
+            .last_exit_code = self.last_exit_code,
         };
         var result: types.PipelineResult = .{};
 
@@ -368,6 +369,21 @@ pub const Shell = struct {
             const out = try a.alloc(types.Value, 1);
             out[0] = .{ .string = self.environ.get("HOME") orelse "" };
             return out;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "PSVersionTable")) {
+            var ctx: cmdlets.ExecContext = .{
+                .allocator = a,
+                .io = self.io,
+                .environ = self.environ,
+                .vars = &self.vars,
+                .loc_stack = &self.loc_stack,
+                .last_exit_code = self.last_exit_code,
+            };
+            var res: types.PipelineResult = .{};
+            if (cmdlets.findCmdlet("Get-PSVersionTable")) |info| {
+                try cmdlets.executeCmdlet(&ctx, "Get-PSVersionTable", info, &.{}, &.{}, &res);
+                return res.values;
+            }
         }
         if (name.len > 4 and std.ascii.eqlIgnoreCase(name[0..4], "env:")) {
             const env_name = name[4..];
@@ -601,7 +617,19 @@ fn resolveStageCmdlet(stage: parser.Stage) ?*const types.CmdletInfo {
         std.ascii.eqlIgnoreCase(info.full_name, "Get-Member") or
         std.ascii.eqlIgnoreCase(info.full_name, "Get-Help") or
         std.ascii.eqlIgnoreCase(info.full_name, "Get-Alias") or
-        std.ascii.eqlIgnoreCase(info.full_name, "Get-Module"))
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-Module") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-Verb") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-PSDrive") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-CimInstance") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-CimClass") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Skip-Object") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Reverse-Object") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-Count") or
+        std.ascii.eqlIgnoreCase(info.full_name, "New-Object") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Add-Member") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Select-Expand") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-Range") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-ShellStats"))
     {
         return info;
     }

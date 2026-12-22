@@ -64,10 +64,10 @@ def check(name, cond, detail=""):
 def test_big_things():
     print("\n=== 1. BIG THINGS (OS Introspection, Pipelines, JSON, Mixed Pipes) ===")
 
-    # 1.1 Reflection registry count == 100 cmdlets
+    # 1.1 Reflection registry count == 200 cmdlets
     r = run_c("Get-Command | ConvertTo-Json")
     cmds = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-    check("Get-Command reflects exactly 100 cmdlets", r.returncode == 0 and len(cmds) == 100, f"rc={r.returncode} count={len(cmds)} stderr={r.stderr}")
+    check("Get-Command reflects exactly 200 cmdlets", r.returncode == 0 and len(cmds) == 200, f"rc={r.returncode} count={len(cmds)} stderr={r.stderr}")
 
     # 1.2 Get-SystemInfo live kernel/host introspection
     r = run_c("Get-SystemInfo | ConvertTo-Json")
@@ -161,12 +161,12 @@ def test_big_things():
         f"rc={r.returncode} out={r.stdout} err={r.stderr}",
     )
 
-    # 1.12 Cmdlet -> External -> Cmdlet 3-way mixed sandwich!
+    # 1.12 Cmdlet -> External -> Cmdlet 3-way mixed sandwich! (Get-NetAdapter + Get-NetAdapterStatistics = 2)
     r = run_c("Get-Command | grep Get-Net | Select-String -Pattern Adapter | Measure-Object | ConvertTo-Json")
     m3 = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
     check(
         "3-way sandwich: Get-Command | grep | Select-String | Measure-Object",
-        r.returncode == 0 and len(m3) == 1 and m3[0].get("Count", 0) == 1,
+        r.returncode == 0 and len(m3) == 1 and m3[0].get("Count", 0) == 2,
         f"out={r.stdout} err={r.stderr}",
     )
 
@@ -497,6 +497,28 @@ def test_pty_interactive():
             f"max_len={max_len} lines={table_lines[:8]!r}",
         )
 
+        # 4.5c Tab completion on CIM class names (`Get-CimInstance Win32_B<Tab>` -> `Win32_BIOS`)
+        os.write(master_fd, b"Get-CimInstance Win32_B\t")
+        out_cim = read_pty(master_fd, timeout=0.8)
+        check(
+            "Tab completes CIM classes (`Get-CimInstance Win32_B<Tab>` -> Win32_BIOS / Win32_BaseBoard / Win32_Battery)",
+            "Win32_BIOS" in out_cim and "Win32_BaseBoard" in out_cim,
+            f"out={out_cim!r}",
+        )
+        os.write(master_fd, b"\x03")
+        _ = read_pty(master_fd, timeout=0.4)
+
+        # 4.5d Tab completion on Get-Help target (`Get-Help Get-Elf<Tab>` -> `Get-ElfInfo`)
+        os.write(master_fd, b"Get-Help Get-Elf\t")
+        out_help = read_pty(master_fd, timeout=0.8)
+        check(
+            "Tab completes `Get-Help` target (`Get-Help Get-Elf<Tab>` -> `Get-ElfInfo`)",
+            "Get-ElfInfo" in out_help,
+            f"out={out_help!r}",
+        )
+        os.write(master_fd, b"\x03")
+        _ = read_pty(master_fd, timeout=0.4)
+
         # 4.6 Ctrl+D on empty line exits cleanly with rc=0
         os.write(master_fd, b"\x04")
         proc.wait(timeout=3)
@@ -515,7 +537,7 @@ def test_v03_cmdlet_suite():
         # 5.1 Get-Module & Get-Alias
         r = run_c("Get-Module | ConvertTo-Json")
         mods = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-Module reports all 8 loaded provider modules", r.returncode == 0 and len(mods) == 8, f"out={r.stdout[:200]}")
+        check("Get-Module reports all 16 loaded provider modules", r.returncode == 0 and len(mods) == 16, f"out={r.stdout[:200]}")
 
         r = run_c("Get-Alias -Name g* | Measure-Object | ConvertTo-Json")
         am = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
@@ -631,12 +653,229 @@ def test_v03_cmdlet_suite():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_v05_200_cmdlet_suite():
+    print("\n=== 6. V0.5.0 200-CMDLET EXPANSION (CIM, PSCore, NetText, Desktop, Text, Kernel, Dev, PSCompat) ===")
+    tmp = tempfile.mkdtemp(prefix="uush-v05-")
+    try:
+        # 6.1 CIM / WMI & Hardware
+        r = run_c("Get-CimClass | ConvertTo-Json")
+        cc = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-CimClass lists all 14 live CIM/WMI classes", r.returncode == 0 and len(cc) == 14, f"out={r.stdout[:200]}")
+
+        for cls in ["Win32_OperatingSystem", "Win32_Processor", "Win32_BIOS", "Win32_LogicalDisk", "Linux_KernelModule"]:
+            r = run_c(f"Get-CimInstance {cls} | ConvertTo-Json")
+            ci = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+            check(f"Get-CimInstance {cls} returns live objects", r.returncode == 0 and len(ci) >= 1, f"out={r.stdout[:180]} err={r.stderr}")
+
+        r = run_c("Get-ComputerInfo | ConvertTo-Json")
+        cinfo = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-ComputerInfo reports DMI/OS/CPU/RAM", r.returncode == 0 and len(cinfo) == 1, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-Counter | ConvertTo-Json")
+        cnt = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Counter emits live perf counters", r.returncode == 0 and len(cnt) >= 5, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-Culture | ConvertTo-Json")
+        cult = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Culture parses locale", r.returncode == 0 and len(cult) == 1, f"out={r.stdout}")
+
+        r = run_c("Get-Sysctl kernel.ostype | ConvertTo-Json")
+        sc = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Sysctl kernel.ostype == Linux", r.returncode == 0 and len(sc) == 1 and sc[0].get("Value") == "Linux", f"out={r.stdout}")
+
+        r = run_c("Get-CpuInfo | ConvertTo-Json")
+        cpu = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-CpuInfo parses /proc/cpuinfo", r.returncode == 0 and len(cpu) == 1 and cpu[0].get("LogicalCores", 0) >= 1, f"out={r.stdout}")
+
+        r = run_c("Get-MemoryInfo | ConvertTo-Json")
+        mem = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-MemoryInfo parses /proc/meminfo", r.returncode == 0 and len(mem) == 1 and mem[0].get("TotalBytes", 0) > 0, f"out={r.stdout}")
+
+        r = run_c("Get-GpuInfo | ConvertTo-Json")
+        check("Get-GpuInfo scans /sys/class/drm cleanly", r.returncode == 0, f"err={r.stderr}")
+
+        r = run_c("Get-Display | ConvertTo-Json")
+        check("Get-Display scans DRM connectors cleanly", r.returncode == 0, f"err={r.stderr}")
+
+        # 6.2 PSCore & Polish
+        r = run_c("Get-Verb | Measure-Object | ConvertTo-Json")
+        vm = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Verb enumerates all PowerShell verbs (>= 40)", r.returncode == 0 and len(vm) == 1 and vm[0].get("Count", 0) >= 40, f"out={r.stdout}")
+
+        r = run_c("Get-PSDrive | ConvertTo-Json")
+        dr = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-PSDrive lists virtual + mounted drives", r.returncode == 0 and any(d.get("Name") == "Env" for d in dr), f"out={r.stdout[:200]}")
+
+        r = run_c("$PSVersionTable | ConvertTo-Json")
+        pv = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("$PSVersionTable automatic variable reports v0.5.0 / 200 cmdlets", r.returncode == 0 and len(pv) == 1 and pv[0].get("UushVersion") == "0.5.0" and pv[0].get("CmdletCount") == 200, f"out={r.stdout}")
+
+        r = run_c("Get-Command -Module Uush.Cim | Get-Count")
+        check("Get-Command -Module Uush.Cim | Get-Count == 12", r.returncode == 0 and r.stdout.strip() == "12", f"out={r.stdout!r}")
+
+        r = run_c("Get-Command -Module Uush.Cim | Format-Wide")
+        check("Format-Wide renders compact multi-column grid", r.returncode == 0 and "Get-CimInstance" in r.stdout and "Get-GpuInfo" in r.stdout, f"out={r.stdout}")
+
+        r = run_c("Get-Location | Format-Custom")
+        check("Format-Custom renders class tree", r.returncode == 0 and "class Linux.Location" in r.stdout, f"out={r.stdout}")
+
+        r = run_c("Get-Command -Module Uush.System | Select-Object -ExpandProperty Name")
+        check("Select-Object -ExpandProperty emits raw unboxed values", r.returncode == 0 and "Get-Service" in r.stdout and "----" not in r.stdout, f"out={r.stdout!r}")
+
+        # 6.3 NetText & Serialization
+        r = run_c("Get-NetAdapterStatistics -Name lo | ConvertTo-Json")
+        nas = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-NetAdapterStatistics reads lo counters", r.returncode == 0 and len(nas) == 1 and nas[0].get("Name") == "lo", f"out={r.stdout}")
+
+        r = run_c("Get-HostsEntry | ConvertTo-Json")
+        he = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-HostsEntry parses /etc/hosts", r.returncode == 0 and len(he) >= 1, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-Acl /etc/hosts | ConvertTo-Json")
+        acl = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Acl resolves owner=root on /etc/hosts", r.returncode == 0 and len(acl) == 1 and acl[0].get("Owner") == "root", f"out={r.stdout}")
+
+        r = run_c("Get-OpenFile | Measure-Object | ConvertTo-Json")
+        of = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-OpenFile lists open FDs on self", r.returncode == 0 and len(of) == 1 and of[0].get("Count", 0) >= 3, f"out={r.stdout}")
+
+        r = run_c("Get-Location | ConvertTo-Xml")
+        check("ConvertTo-Xml emits valid XML", r.returncode == 0 and "<?xml" in r.stdout and "<Objects>" in r.stdout, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-Location | ConvertTo-Yaml")
+        check("ConvertTo-Yaml emits YAML", r.returncode == 0 and "Path:" in r.stdout, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-Range 1 5 | Join-String -Separator ',' -OutputPrefix '[' -OutputSuffix ']'")
+        check("Get-Range + Join-String produces [1,2,3,4,5]", r.returncode == 0 and r.stdout.strip() == "[1,2,3,4,5]", f"out={r.stdout!r}")
+
+        r = run_c("Get-Location | Format-Json")
+        check("Format-Json emits pretty-printed JSON", r.returncode == 0 and '\n  "Path":' in r.stdout, f"out={r.stdout!r}")
+
+        # 6.4 Desktop, Flatpak, Git, Ports, Benchmark
+        r = run_c("Get-Flatpak | ConvertTo-Json")
+        check("Get-Flatpak enumerates flatpaks cleanly", r.returncode == 0, f"err={r.stderr}")
+
+        r = run_c("Get-Port | ConvertTo-Json")
+        check("Get-Port maps listening sockets to PIDs cleanly", r.returncode == 0, f"err={r.stderr}")
+
+        r = run_c("Get-GitLog -Count 3 | ConvertTo-Json")
+        gl = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-GitLog returns recent repo commits", r.returncode == 0 and len(gl) == 3, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-GitBranch | ConvertTo-Json")
+        gb = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-GitBranch reports main branch", r.returncode == 0 and any(b.get("Name") == "main" for b in gb), f"out={r.stdout}")
+
+        r = run_c("Get-ShellBenchmark | ConvertTo-Json")
+        bm = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-ShellBenchmark runs live microbenchmarks", r.returncode == 0 and len(bm) == 3, f"out={r.stdout}")
+
+        # 6.5 Text & Pipeline Utilities
+        r = run_c("Get-Range 1 6 | Skip-Object 2 | Reverse-Object | Join-String -Separator '-'")
+        check("Skip-Object + Reverse-Object pipeline (6-5-4-3)", r.returncode == 0 and r.stdout.strip() == "6-5-4-3", f"out={r.stdout!r}")
+
+        r = run_c("Write-Output '  Hello World  ' | Trim-String | ConvertTo-Lower | Edit-String world uush")
+        check("Trim-String | ConvertTo-Lower | Edit-String pipeline", r.returncode == 0 and r.stdout.strip() == "hello uush", f"out={r.stdout!r}")
+
+        r = run_c("Write-Output 'a b&c=1' | ConvertTo-UrlEncoded | ConvertFrom-UrlEncoded")
+        check("ConvertTo-UrlEncoded | ConvertFrom-UrlEncoded round-trip", r.returncode == 0 and r.stdout.strip() == "a b&c=1", f"out={r.stdout!r}")
+
+        r = run_c("Get-Hash 'hello' -Algorithm SHA256")
+        check("Get-Hash SHA256('hello') exact match", r.returncode == 0 and r.stdout.strip() == "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824", f"out={r.stdout!r}")
+
+        r = run_c("New-Password -Length 24 -NoSymbols")
+        check("New-Password generates 24-char alphanumeric secret", r.returncode == 0 and len(r.stdout.strip()) == 24 and r.stdout.strip().isalnum(), f"out={r.stdout!r}")
+
+        r = run_c("ConvertFrom-Hex '75 75 73 68'")
+        check("ConvertFrom-Hex decodes 'uush'", r.returncode == 0 and r.stdout.strip() == "uush", f"out={r.stdout!r}")
+
+        # 6.6 Kernel (Sys2)
+        r = run_c("Get-LoadAverage | ConvertTo-Json")
+        la = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-LoadAverage parses /proc/loadavg", r.returncode == 0 and len(la) == 1 and la[0].get("TotalTasks", 0) >= 1, f"out={r.stdout}")
+
+        r = run_c("Get-Limit | Measure-Object | ConvertTo-Json")
+        lm = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Limit parses /proc/self/limits (>= 10 limits)", r.returncode == 0 and len(lm) == 1 and lm[0].get("Count", 0) >= 10, f"out={r.stdout}")
+
+        r = run_c("Get-ProcessTree | Select-Object -First 5 | ConvertTo-Json")
+        pt = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-ProcessTree builds parent/child tree", r.returncode == 0 and len(pt) == 5, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-BootInfo | ConvertTo-Json")
+        bi = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-BootInfo reports Firmware/InitPid1/Cmdline", r.returncode == 0 and len(bi) == 1 and bi[0].get("Firmware") in ("UEFI", "BIOS"), f"out={r.stdout}")
+
+        r = run_c("Get-Capabilities | ConvertTo-Json")
+        cap = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Capabilities reads /proc/self/status caps", r.returncode == 0 and len(cap) == 1, f"out={r.stdout}")
+
+        r = run_c("Get-Namespace | Measure-Object | ConvertTo-Json")
+        ns = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Namespace reads /proc/self/ns/*", r.returncode == 0 and len(ns) == 1 and ns[0].get("Count", 0) >= 5, f"out={r.stdout}")
+
+        # 6.7 Dev (ELF, MIME, INI, TOML, DuplicateFile, LOC, Path, Which)
+        r = run_c(f"Get-ElfInfo {UUSH} | ConvertTo-Json")
+        elf = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-ElfInfo parses uush binary itself (ELF64 x86_64)", r.returncode == 0 and len(elf) == 1 and elf[0].get("Class") == "ELF64" and elf[0].get("Machine") == "x86_64", f"out={r.stdout}")
+
+        r = run_c(f"Get-MimeType {UUSH} | ConvertTo-Json")
+        mime = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-MimeType detects ELF executable on uush", r.returncode == 0 and len(mime) == 1 and "elf" in mime[0].get("MimeType", "").lower(), f"out={r.stdout}")
+
+        r = run_c("Find-Executable sh | ConvertTo-Json")
+        exe = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Find-Executable locates sh in $PATH", r.returncode == 0 and len(exe) >= 1, f"out={r.stdout}")
+
+        r = run_c("Get-LineCount -Path src | ConvertTo-Json")
+        loc = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-LineCount counts Zig LOC in src/ (> 10,000 lines!)", r.returncode == 0 and any(x.get("Extension") == ".zig" and x.get("Lines", 0) > 10000 for x in loc), f"out={r.stdout}")
+
+        # Duplicate file finder test
+        for fname, body in [("d1.bin", b"identical-content-123"), ("d2.bin", b"identical-content-123"), ("u.bin", b"unique-content-999")]:
+            with open(os.path.join(tmp, fname), "wb") as f:
+                f.write(body)
+        r = run_c(f"Find-DuplicateFile -Path {tmp} | ConvertTo-Json")
+        dups = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Find-DuplicateFile (BLAKE3) detects exactly 2 duplicate files", r.returncode == 0 and len(dups) == 2, f"out={r.stdout}")
+
+        # 6.8 PSCompat (New-Object, Add-Member, Convert-Size, Get-Tree, Get-Calendar, Get-ShellStats)
+        r = run_c("New-Object 'Name=uush,Power=9001' | Add-Member -Name Tier -Value S | ConvertTo-Json")
+        no = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("New-Object | Add-Member builds dynamic PSCustomObject", r.returncode == 0 and len(no) == 1 and no[0].get("Power") == 9001 and no[0].get("Tier") == "S", f"out={r.stdout}")
+
+        r = run_c("Convert-Size 1.5GB | ConvertTo-Json")
+        cs = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Convert-Size 1.5GB calculates exact bytes", r.returncode == 0 and len(cs) == 1 and cs[0].get("Bytes") == int(1.5 * 1024 * 1024 * 1024), f"out={r.stdout}")
+
+        r = run_c("Get-Tree -Path src -Depth 1")
+        check("Get-Tree renders Unicode directory tree", r.returncode == 0 and "├──" in r.stdout and "providers_cim.zig" in r.stdout, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-Calendar -Year 2026 -Month 12")
+        check("Get-Calendar renders December 2026", r.returncode == 0 and "December 2026" in r.stdout and "31" in r.stdout, f"out={r.stdout}")
+
+        r = run_c("Get-ShellStats | ConvertTo-Json")
+        ss = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-ShellStats reports live RSS + 200 Cmdlets + 16 Modules", r.returncode == 0 and len(ss) == 1 and ss[0].get("Cmdlets") == 200 and ss[0].get("Modules") == 16 and ss[0].get("RssBytes", 0) > 0, f"out={r.stdout}")
+
+        # 6.9 Cold-start speed test: 10 invocations of `uush -c "Get-Host"` < 250ms total (< 25ms avg!)
+        t0 = time.time()
+        for _ in range(10):
+            r = run_c("Get-Host | Out-Null")
+            assert r.returncode == 0
+        avg_ms = (time.time() - t0) * 100.0
+        check(f"Cold-start performance: avg {avg_ms:.1f}ms (< 30ms)", avg_ms < 30.0, f"avg_ms={avg_ms:.1f}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_big_things()
     test_everyday_things()
     test_edge_cases()
     test_pty_interactive()
     test_v03_cmdlet_suite()
+    test_v05_200_cmdlet_suite()
 
     print(f"\n=========================================")
     print(f"GAUNTLET SUMMARY: {passed} passed, {failed} failed")

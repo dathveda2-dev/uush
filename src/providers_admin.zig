@@ -1579,16 +1579,77 @@ fn readPacmanPackages(allocator: std.mem.Allocator, io: Io, name_pat: ?[]const u
 
 fn cmdGetPackage(allocator: std.mem.Allocator, io: Io, args: []const Arg) ![]const Value {
     const name_pat = getParamValue(args, "Name", 'n') orelse nthPositional(args, 0);
+    var out: std.ArrayList(Value) = .empty;
+
     if (dirExists(io, "/var/db/pkg")) {
-        return try readPortagePackages(allocator, io, name_pat);
+        const pkgs = try readPortagePackages(allocator, io, name_pat);
+        try out.appendSlice(allocator, pkgs);
+    } else if (fileExists(io, "/var/lib/dpkg/status")) {
+        const pkgs = try readDpkgPackages(allocator, io, name_pat);
+        try out.appendSlice(allocator, pkgs);
+    } else if (dirExists(io, "/var/lib/pacman/local")) {
+        const pkgs = try readPacmanPackages(allocator, io, name_pat);
+        try out.appendSlice(allocator, pkgs);
     }
-    if (fileExists(io, "/var/lib/dpkg/status")) {
-        return try readDpkgPackages(allocator, io, name_pat);
+
+    // Also include system & user Flatpak apps (zero subprocesses!)
+    try appendFlatpakPackages(allocator, io, "/var/lib/flatpak/app", "flatpak-system", name_pat, &out);
+    if (getCurrentUserHome(allocator, io)) |home| {
+        const user_fp = try std.fmt.allocPrint(allocator, "{s}/.local/share/flatpak/app", .{home});
+        try appendFlatpakPackages(allocator, io, user_fp, "flatpak-user", name_pat, &out);
     }
-    if (dirExists(io, "/var/lib/pacman/local")) {
-        return try readPacmanPackages(allocator, io, name_pat);
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn getCurrentUserHome(allocator: std.mem.Allocator, io: Io) ?[]const u8 {
+    const uid = std.os.linux.getuid();
+    const raw = readAbsoluteFile(allocator, io, "/etc/passwd", 256 * 1024) catch return null;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        var it = std.mem.splitScalar(u8, line, ':');
+        _ = it.next() orelse continue; // user
+        _ = it.next() orelse continue; // pass
+        const uid_str = it.next() orelse continue;
+        const parsed_uid = std.fmt.parseInt(u32, uid_str, 10) catch continue;
+        if (parsed_uid != uid) continue;
+        _ = it.next() orelse continue; // gid
+        _ = it.next() orelse continue; // gecos
+        const home = it.next() orelse continue;
+        if (home.len > 0) return home;
     }
-    return &.{};
+    return null;
+}
+
+fn appendFlatpakPackages(
+    allocator: std.mem.Allocator,
+    io: Io,
+    app_root: []const u8,
+    manager: []const u8,
+    name_pat: ?[]const u8,
+    out: *std.ArrayList(Value),
+) !void {
+    var dir = Io.Dir.openDirAbsolute(io, app_root, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        const app_id = try allocator.dupe(u8, entry.name);
+        const short_name = if (std.mem.lastIndexOfScalar(u8, app_id, '.')) |dot| app_id[dot + 1 ..] else app_id;
+
+        if (name_pat) |pat| {
+            if (!types.wildMatch(pat, short_name) and !types.wildMatch(pat, app_id)) continue;
+        }
+
+        const fields = try allocator.alloc(Field, 4);
+        fields[0] = .{ .name = "Category", .value = .{ .string = "flatpak" } };
+        fields[1] = .{ .name = "Name", .value = .{ .string = short_name } };
+        fields[2] = .{ .name = "Version", .value = .{ .string = app_id } };
+        fields[3] = .{ .name = "Manager", .value = .{ .string = manager } };
+        try out.append(allocator, .{ .object = .{ .type_info = &package_type, .fields = fields } });
+    }
 }
 
 // --- 10-12. Start-Service, Stop-Service, Restart-Service ---
@@ -1684,12 +1745,21 @@ fn cmdServiceAction(
 fn classifyModuleName(allocator: std.mem.Allocator, list: []const CmdletInfo, idx: usize) ![]const u8 {
     for (list) |c| {
         if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Process")) return "Uush.Core";
-        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-ChildItem")) return "Uush.Filesystem";
         if (std.ascii.eqlIgnoreCase(c.full_name, "Get-NetAdapter")) return "Uush.System";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-ChildItem")) return "Uush.Filesystem";
         if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Variable")) return "Uush.Language";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-FileHash")) return "Uush.Utility";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Split-Path")) return "Uush.Path";
         if (std.ascii.eqlIgnoreCase(c.full_name, "Get-LocalUser")) return "Uush.Admin";
-        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-HostInfo")) return "Uush.Hardware";
-        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-History")) return "Uush.UX";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Host")) return "Uush.Hardware";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-CimInstance")) return "Uush.Cim";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Verb")) return "Uush.PSCore";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Test-Connection")) return "Uush.NetText";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Flatpak")) return "Uush.Desktop";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Skip-Object")) return "Uush.Text";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-Partition")) return "Uush.Kernel";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "Get-EnvPath")) return "Uush.Dev";
+        if (std.ascii.eqlIgnoreCase(c.full_name, "New-Object")) return "Uush.PSCompat";
     }
     return std.fmt.allocPrint(allocator, "Uush.Module{d}", .{idx + 1});
 }

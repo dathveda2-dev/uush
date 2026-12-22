@@ -8,6 +8,14 @@ const providers_util = @import("providers_util.zig");
 const providers_path = @import("providers_path.zig");
 const providers_admin = @import("providers_admin.zig");
 const providers_extra = @import("providers_extra.zig");
+const providers_cim = @import("providers_cim.zig");
+const providers_pscore = @import("providers_pscore.zig");
+const providers_net_text = @import("providers_net_text.zig");
+const providers_desktop = @import("providers_desktop.zig");
+const providers_text = @import("providers_text.zig");
+const providers_sys2 = @import("providers_sys2.zig");
+const providers_dev = @import("providers_dev.zig");
+const providers_pscompat = @import("providers_pscompat.zig");
 const lang = @import("lang.zig");
 
 const Value = types.Value;
@@ -22,6 +30,7 @@ pub const ExecContext = struct {
     environ: *const std.process.Environ.Map,
     vars: *lang.VarStore,
     loc_stack: *providers_path.LocationStack,
+    last_exit_code: u8 = 0,
 };
 
 // --- Core Reflected Type Descriptors ---
@@ -103,6 +112,7 @@ pub const registry_cmdlets = [_]CmdletInfo{
             .{ .name = "Name", .short = 'n', .type_name = "String", .positional = 0, .doc = "Wildcard filter on cmdlet name or alias" },
             .{ .name = "Verb", .short = 'v', .type_name = "String", .doc = "Filter by verb (e.g. Get, Sort)" },
             .{ .name = "Noun", .type_name = "String", .doc = "Filter by noun (e.g. Process)" },
+            .{ .name = "Module", .short = 'm', .type_name = "String", .doc = "Filter by module name (e.g. Uush.Cim, *Dev*)" },
         },
         .output_type = .cmdlet,
         .example = "Get-Command -Verb Get",
@@ -196,6 +206,7 @@ pub const registry_cmdlets = [_]CmdletInfo{
         .summary = "Projects properties, deduplicates (-Unique), or slices the first/last N objects.",
         .params = &.{
             .{ .name = "Property", .type_name = "String[]", .doc = "Comma-separated or space-separated property names" },
+            .{ .name = "ExpandProperty", .type_name = "String", .doc = "Extract a single property's raw values directly into the pipeline" },
             .{ .name = "First", .type_name = "Int64", .doc = "Keep only the first N objects" },
             .{ .name = "Last", .type_name = "Int64", .doc = "Keep only the last N objects" },
             .{ .name = "Unique", .type_name = "Switch", .doc = "Keep only distinct items (by selected property or full value)" },
@@ -271,7 +282,7 @@ pub const registry_cmdlets = [_]CmdletInfo{
     },
 };
 
-/// Unified Reflection Registry across all built-in modules (100 cmdlets across 8 modules).
+/// Unified Reflection Registry across all built-in modules (200 cmdlets across 16 modules).
 pub const all_cmdlet_lists = [_][]const CmdletInfo{
     &registry_cmdlets,
     &providers_sys.sys_cmdlets,
@@ -281,9 +292,36 @@ pub const all_cmdlet_lists = [_][]const CmdletInfo{
     &providers_path.path_cmdlets,
     &providers_admin.admin_cmdlets,
     &providers_extra.extra_cmdlets,
+    &providers_cim.cim_cmdlets,
+    &providers_pscore.pscore_cmdlets,
+    &providers_net_text.net_text_cmdlets,
+    &providers_desktop.desktop_cmdlets,
+    &providers_text.text_cmdlets,
+    &providers_sys2.sys2_cmdlets,
+    &providers_dev.dev_cmdlets,
+    &providers_pscompat.pscompat_cmdlets,
 };
 
-/// Unified TypeInfo catalog for `$_.` and `-Property` reflection & completion (43 types).
+pub const module_names = [_][]const u8{
+    "Uush.Core",
+    "Uush.System",
+    "Uush.Filesystem",
+    "Uush.Language",
+    "Uush.Utility",
+    "Uush.Path",
+    "Uush.Admin",
+    "Uush.Hardware",
+    "Uush.Cim",
+    "Uush.PSCore",
+    "Uush.NetText",
+    "Uush.Desktop",
+    "Uush.Text",
+    "Uush.Kernel",
+    "Uush.Dev",
+    "Uush.PSCompat",
+};
+
+/// Unified TypeInfo catalog for `$_.` and `-Property` reflection & completion (107 types).
 pub const all_type_infos = [_]*const TypeInfo{
     &cmdlet_type,
     &member_type,
@@ -328,6 +366,70 @@ pub const all_type_infos = [_]*const TypeInfo{
     &providers_extra.usb_device_type,
     &providers_extra.started_process_type,
     &providers_extra.hex_line_type,
+    &providers_cim.cim_class_type,
+    &providers_cim.cim_instance_type,
+    &providers_cim.computer_info_type,
+    &providers_cim.perf_counter_type,
+    &providers_cim.culture_info_type,
+    &providers_cim.kernel_module_type,
+    &providers_cim.sysctl_param_type,
+    &providers_cim.cpu_info_type,
+    &providers_cim.memory_info_type,
+    &providers_cim.gpu_info_type,
+    &providers_cim.display_info_type,
+    &providers_pscore.verb_info_type,
+    &providers_pscore.ps_drive_type,
+    &providers_pscore.ps_version_type,
+    &providers_net_text.ping_result_type,
+    &providers_net_text.net_neighbor_type,
+    &providers_net_text.net_adapter_stats_type,
+    &providers_net_text.dns_server_type,
+    &providers_net_text.hosts_entry_type,
+    &providers_net_text.key_value_type,
+    &providers_net_text.acl_info_type,
+    &providers_net_text.open_file_type,
+    &providers_net_text.cron_job_type,
+    &providers_desktop.flatpak_app_type,
+    &providers_desktop.container_info_type,
+    &providers_desktop.audio_device_type,
+    &providers_desktop.git_status_type,
+    &providers_desktop.git_commit_type,
+    &providers_desktop.git_branch_type,
+    &providers_desktop.listening_port_type,
+    &providers_desktop.login_session_type,
+    &providers_desktop.font_info_type,
+    &providers_desktop.benchmark_result_type,
+    &providers_text.string_stats_type,
+    &providers_sys2.partition_info_type,
+    &providers_sys2.swap_device_type,
+    &providers_sys2.load_average_type,
+    &providers_sys2.cgroup_info_type,
+    &providers_sys2.resource_limit_type,
+    &providers_sys2.process_tree_type,
+    &providers_sys2.interrupt_info_type,
+    &providers_sys2.filesystem_info_type,
+    &providers_sys2.kernel_log_entry_type,
+    &providers_sys2.log_entry_type,
+    &providers_sys2.process_caps_type,
+    &providers_sys2.namespace_info_type,
+    &providers_sys2.logged_in_user_type,
+    &providers_sys2.boot_info_type,
+    &providers_dev.path_entry_type,
+    &providers_dev.executable_info_type,
+    &providers_dev.git_diff_stat_type,
+    &providers_dev.git_tag_type,
+    &providers_dev.git_remote_type,
+    &providers_dev.elf_info_type,
+    &providers_dev.mime_info_type,
+    &providers_dev.ini_entry_type,
+    &providers_dev.toml_entry_type,
+    &providers_dev.duplicate_file_type,
+    &providers_dev.loc_stat_type,
+    &providers_dev.port_scan_type,
+    &providers_pscompat.timestamp_info_type,
+    &providers_pscompat.size_conversion_type,
+    &providers_pscompat.diff_line_type,
+    &providers_pscompat.shell_stats_type,
 };
 
 pub fn findCmdlet(name: []const u8) ?*const CmdletInfo {
@@ -366,13 +468,21 @@ pub fn executeCmdlet(
         std.ascii.eqlIgnoreCase(info.full_name, "Where-Object") or
         std.ascii.eqlIgnoreCase(info.full_name, "Sort-Object") or
         std.ascii.eqlIgnoreCase(info.full_name, "Select-Object") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Skip-Object") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Reverse-Object") or
         std.ascii.eqlIgnoreCase(info.full_name, "Get-Unique") or
         std.ascii.eqlIgnoreCase(info.full_name, "Format-Table") or
         std.ascii.eqlIgnoreCase(info.full_name, "Format-List") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Format-Wide") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Format-Custom") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Format-Json") or
         std.ascii.eqlIgnoreCase(info.full_name, "ConvertTo-Json") or
         std.ascii.eqlIgnoreCase(info.full_name, "ConvertTo-Csv") or
         std.ascii.eqlIgnoreCase(info.full_name, "ConvertTo-Html") or
+        std.ascii.eqlIgnoreCase(info.full_name, "ConvertTo-Xml") or
+        std.ascii.eqlIgnoreCase(info.full_name, "ConvertTo-Yaml") or
         std.ascii.eqlIgnoreCase(info.full_name, "Export-Csv") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Join-String") or
         std.ascii.eqlIgnoreCase(info.full_name, "Out-File") or
         std.ascii.eqlIgnoreCase(info.full_name, "Out-String") or
         std.ascii.eqlIgnoreCase(info.full_name, "Tee-Object");
@@ -406,6 +516,38 @@ pub fn executeCmdlet(
         return;
     }
     if (try providers_extra.execute(ctx.allocator, ctx.io, ctx.environ, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_cim.execute(ctx.allocator, ctx.io, ctx.environ, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_pscore.execute(ctx.allocator, ctx.io, ctx.environ, ctx.vars, &all_cmdlet_lists, ctx.last_exit_code, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_net_text.execute(ctx.allocator, ctx.io, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_desktop.execute(ctx.allocator, ctx.io, ctx.environ, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_text.execute(ctx.allocator, ctx.io, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_sys2.execute(ctx.allocator, ctx.io, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_dev.execute(ctx.allocator, ctx.io, ctx.environ, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_pscompat.execute(ctx.allocator, ctx.io, &all_cmdlet_lists, info.full_name, args, input)) |vals| {
         result.values = vals;
         return;
     }
@@ -499,9 +641,14 @@ fn cmdGetCommand(ctx: *ExecContext, args: []const Arg) ![]const Value {
     const name_pat = getParamValue(args, "Name", 'n') orelse firstPositional(args);
     const verb_pat = getParamValue(args, "Verb", 'v');
     const noun_pat = getParamValue(args, "Noun", null);
+    const mod_pat = getParamValue(args, "Module", 'm');
 
     var out: std.ArrayList(Value) = .empty;
-    for (all_cmdlet_lists) |list| {
+    for (all_cmdlet_lists, 0..) |list, mod_idx| {
+        const mod_name = if (mod_idx < module_names.len) module_names[mod_idx] else "Uush.Extra";
+        if (mod_pat) |mp| {
+            if (!types.wildMatch(mp, mod_name)) continue;
+        }
         for (list) |c| {
             if (verb_pat) |vp| {
                 if (!types.wildMatch(vp, c.verb.asText())) continue;
@@ -761,6 +908,7 @@ fn cmdWhereObject(ctx: *ExecContext, args: []const Arg, input: []const Value) ![
 fn cmdSelectObject(ctx: *ExecContext, args: []const Arg, input: []const Value, result: *types.PipelineResult) ![]const Value {
     const a = ctx.allocator;
     var props: std.ArrayList([]const u8) = .empty;
+    var expand_prop: ?[]const u8 = null;
     var first_n: ?usize = null;
     var last_n: ?usize = null;
     var unique = false;
@@ -781,6 +929,11 @@ fn cmdSelectObject(ctx: *ExecContext, args: []const Arg, input: []const Value, r
                 }
             } else if (std.ascii.eqlIgnoreCase(p, "Unique")) {
                 unique = true;
+            } else if (std.ascii.eqlIgnoreCase(p, "ExpandProperty")) {
+                if (i + 1 < args.len) {
+                    i += 1;
+                    expand_prop = args[i].text;
+                }
             } else if (std.ascii.eqlIgnoreCase(p, "Property")) {
                 while (i + 1 < args.len and args[i + 1].kind != .param) {
                     i += 1;
@@ -802,6 +955,21 @@ fn cmdSelectObject(ctx: *ExecContext, args: []const Arg, input: []const Value, r
     if (last_n) |n| {
         const start = if (n >= working.len) 0 else working.len - n;
         working = working[start..];
+    }
+
+    if (expand_prop) |ep| {
+        var expanded: std.ArrayList(Value) = .empty;
+        for (working) |item| {
+            if (item == .object) {
+                if (item.object.getField(ep)) |fv| {
+                    try expanded.append(a, fv);
+                }
+            } else {
+                try expanded.append(a, item);
+            }
+        }
+        result.selected_props = &.{};
+        return expanded.toOwnedSlice(a);
     }
 
     if (props.items.len > 0) {
@@ -896,25 +1064,61 @@ fn cmdSortObject(ctx: *ExecContext, args: []const Arg, input: []const Value) ![]
     return items;
 }
 
-test "unified reflection registry exposes 100 cmdlets across all 8 modules" {
+test "unified reflection registry exposes 200 cmdlets with zero name/alias collisions and full type coverage" {
     var total: usize = 0;
-    for (all_cmdlet_lists) |list| total += list.len;
-    try std.testing.expectEqual(@as(usize, 100), total);
-    try std.testing.expect(findCmdlet("get-process") != null);
-    try std.testing.expect(findCmdlet("Get-NetAdapter") != null);
-    try std.testing.expect(findCmdlet("Get-Service") != null);
-    try std.testing.expect(findCmdlet("Get-ChildItem") != null);
-    try std.testing.expect(findCmdlet("Select-String") != null);
-    try std.testing.expect(findCmdlet("Measure-Object") != null);
-    try std.testing.expect(findCmdlet("ConvertFrom-Json") != null);
-    try std.testing.expect(findCmdlet("Get-FileHash") != null);
-    try std.testing.expect(findCmdlet("ConvertFrom-Csv") != null);
-    try std.testing.expect(findCmdlet("Push-Location") != null);
-    try std.testing.expect(findCmdlet("Get-Package") != null);
-    try std.testing.expect(findCmdlet("Get-NetIPAddress") != null);
-    try std.testing.expect(findCmdlet("Format-Hex") != null);
-    try std.testing.expect(findCmdlet("Get-Thermal") != null);
-    try std.testing.expect(findCmdlet("Get-Alias") != null);
-    try std.testing.expect(findCmdlet("Write-Warning") != null);
+    var seen_names = std.StringHashMap(void).init(std.testing.allocator);
+    defer seen_names.deinit();
+    var seen_aliases = std.StringHashMap([]const u8).init(std.testing.allocator);
+    defer seen_aliases.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (all_cmdlet_lists) |list| {
+        total += list.len;
+        for (list) |cmd| {
+            const lower_name = try std.ascii.allocLowerString(a, cmd.full_name);
+            if (seen_names.contains(lower_name)) {
+                std.debug.print("DUPLICATE CMDLET NAME: {s}\n", .{cmd.full_name});
+                return error.DuplicateCmdletName;
+            }
+            try seen_names.put(lower_name, {});
+
+            for (cmd.aliases) |al| {
+                const lower_al = try std.ascii.allocLowerString(a, al);
+                if (seen_aliases.get(lower_al)) |owner| {
+                    std.debug.print("DUPLICATE ALIAS '{s}' between {s} and {s}\n", .{ al, owner, cmd.full_name });
+                    return error.DuplicateAlias;
+                }
+                try seen_aliases.put(lower_al, cmd.full_name);
+            }
+
+            // Every structured output_type must exist in all_type_infos for $_. Tab completion
+            switch (cmd.output_type) {
+                .any, .null_val, .bool_val, .int_val, .uint_val, .float_val, .string, .bytes, .list, .object, .custom => {},
+                else => {
+                    var found_type = false;
+                    for (all_type_infos) |ti| {
+                        if (ti.id == cmd.output_type) {
+                            found_type = true;
+                            break;
+                        }
+                    }
+                    if (!found_type) {
+                        std.debug.print("MISSING TypeInfo for {s} (.{s})\n", .{ cmd.full_name, @tagName(cmd.output_type) });
+                        return error.MissingTypeInfo;
+                    }
+                },
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 200), total);
+    try std.testing.expect(findCmdlet("Get-CimInstance") != null);
+    try std.testing.expect(findCmdlet("Get-ElfInfo") != null);
+    try std.testing.expect(findCmdlet("Find-DuplicateFile") != null);
+    try std.testing.expect(findCmdlet("Get-ProcessTree") != null);
+    try std.testing.expect(findCmdlet("New-Object") != null);
+    try std.testing.expect(findCmdlet("Skip-Object") != null);
     try std.testing.expect(findCmdlet("does-not-exist") == null);
 }

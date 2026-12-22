@@ -155,6 +155,7 @@ const builtin_vars = [_][]const u8{
     "$LASTEXITCODE",
     "$PWD",
     "$HOME",
+    "$PSVersionTable",
 };
 
 /// Context-aware tab completion supporting:
@@ -317,6 +318,66 @@ pub fn complete(
             .replace_end = clamped_cursor,
             .candidates = try results.toOwnedSlice(allocator),
         };
+    }
+
+    // Rule (b.2): CIM class name completion for Get-CimInstance / Get-CimClass
+    {
+        const cmd_name = firstToken(ctx.stage_before_word);
+        if (std.ascii.eqlIgnoreCase(cmd_name, "Get-CimInstance") or
+            std.ascii.eqlIgnoreCase(cmd_name, "gcim") or
+            std.ascii.eqlIgnoreCase(cmd_name, "gwmi") or
+            std.ascii.eqlIgnoreCase(cmd_name, "Get-WmiObject") or
+            std.ascii.eqlIgnoreCase(cmd_name, "Get-CimClass") or
+            std.ascii.eqlIgnoreCase(cmd_name, "gcls"))
+        {
+            const cim_classes = [_][]const u8{
+                "Win32_OperatingSystem",
+                "Win32_ComputerSystem",
+                "Win32_Processor",
+                "Win32_PhysicalMemory",
+                "Win32_BIOS",
+                "Win32_BaseBoard",
+                "Win32_VideoController",
+                "Win32_LogicalDisk",
+                "Win32_DiskDrive",
+                "Win32_NetworkAdapter",
+                "Win32_Service",
+                "Win32_Battery",
+                "Win32_UserAccount",
+                "Linux_KernelModule",
+            };
+            for (cim_classes) |cls| {
+                if (startsWithIgnoreCase(cls, prefix)) {
+                    const cand = try allocator.dupe(u8, cls);
+                    try appendUniqueIgnoreCase(allocator, &results, cand);
+                }
+            }
+            if (results.items.len > 0) {
+                return .{
+                    .replace_start = word_start,
+                    .replace_end = clamped_cursor,
+                    .candidates = try results.toOwnedSlice(allocator),
+                };
+            }
+        }
+        // Rule (b.3): Cmdlet name completion for Get-Help / help
+        if (std.ascii.eqlIgnoreCase(cmd_name, "Get-Help") or std.ascii.eqlIgnoreCase(cmd_name, "help")) {
+            for (src.cmdlet_lists) |list| {
+                for (list) |cmd| {
+                    if (startsWithIgnoreCase(cmd.full_name, prefix)) {
+                        const cand = try allocator.dupe(u8, cmd.full_name);
+                        try appendUniqueIgnoreCase(allocator, &results, cand);
+                    }
+                }
+            }
+            if (results.items.len > 0) {
+                return .{
+                    .replace_start = word_start,
+                    .replace_end = clamped_cursor,
+                    .candidates = try results.toOwnedSlice(allocator),
+                };
+            }
+        }
     }
 
     // Rule (e): Path completion
