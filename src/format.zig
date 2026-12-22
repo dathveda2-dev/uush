@@ -44,9 +44,29 @@ pub fn renderResult(
     switch (result.output_mode) {
         .json => try renderJson(allocator, writer, result.values, result.selected_props),
         .list => try renderList(allocator, writer, result.values, result.selected_props, use_color),
-        .table, .auto_table => try renderTable(allocator, writer, result.values, result.selected_props, use_color),
+        .table => try renderTable(allocator, writer, result.values, result.selected_props, use_color),
+        .auto_table => {
+            if (allScalars(result.values)) {
+                for (result.values) |val| {
+                    const s = try val.formatValue(allocator);
+                    try writer.writeAll(s);
+                    if (s.len == 0 or s[s.len - 1] != '\n') {
+                        try writer.writeByte('\n');
+                    }
+                }
+            } else {
+                try renderTable(allocator, writer, result.values, result.selected_props, use_color);
+            }
+        },
     }
     try writer.flush();
+}
+
+fn allScalars(values: []const Value) bool {
+    for (values) |v| {
+        if (v == .object) return false;
+    }
+    return true;
 }
 
 fn resolveColumns(allocator: std.mem.Allocator, first: Value, selected_props: []const []const u8) ![]const []const u8 {

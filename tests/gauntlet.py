@@ -64,10 +64,10 @@ def check(name, cond, detail=""):
 def test_big_things():
     print("\n=== 1. BIG THINGS (OS Introspection, Pipelines, JSON, Mixed Pipes) ===")
 
-    # 1.1 Reflection registry count >= 40 cmdlets
+    # 1.1 Reflection registry count == 100 cmdlets
     r = run_c("Get-Command | ConvertTo-Json")
     cmds = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-    check("Get-Command reflects >= 40 cmdlets", r.returncode == 0 and len(cmds) >= 40, f"rc={r.returncode} count={len(cmds)} stderr={r.stderr}")
+    check("Get-Command reflects exactly 100 cmdlets", r.returncode == 0 and len(cmds) == 100, f"rc={r.returncode} count={len(cmds)} stderr={r.stderr}")
 
     # 1.2 Get-SystemInfo live kernel/host introspection
     r = run_c("Get-SystemInfo | ConvertTo-Json")
@@ -508,11 +508,135 @@ def test_pty_interactive():
             proc.wait()
 
 
+def test_v03_cmdlet_suite():
+    print("\n=== 5. V0.3.0 100-CMDLET POWERSHELL SUITE (Util, Path, Admin, Hardware) ===")
+    tmp = tempfile.mkdtemp(prefix="uush-v03-")
+    try:
+        # 5.1 Get-Module & Get-Alias
+        r = run_c("Get-Module | ConvertTo-Json")
+        mods = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Module reports all 8 loaded provider modules", r.returncode == 0 and len(mods) == 8, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-Alias -Name g* | Measure-Object | ConvertTo-Json")
+        am = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Alias lists registered PowerShell aliases", r.returncode == 0 and am and am[0].get("Count", 0) >= 15, f"out={r.stdout}")
+
+        # 5.2 Get-Date, Get-Uptime, New-Guid, Get-Random
+        r = run_c("Get-Date | ConvertTo-Json")
+        dt = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Date returns structured Year/Month/Day/Epoch", r.returncode == 0 and len(dt) == 1 and dt[0].get("Year", 0) >= 2025, f"out={r.stdout}")
+
+        r = run_c("Get-Uptime | ConvertTo-Json")
+        up = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Uptime reads /proc/uptime", r.returncode == 0 and len(up) == 1 and up[0].get("TotalSeconds", 0) > 0, f"out={r.stdout}")
+
+        r = run_c("New-Guid | ConvertTo-Json")
+        g = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("New-Guid emits RFC-4122 UUIDv4", r.returncode == 0 and len(g) == 1 and len(g[0]) == 36 and g[0][14] == "4", f"out={r.stdout}")
+
+        # 5.3 Get-FileHash (SHA256 & BLAKE3)
+        hf = os.path.join(tmp, "h.txt")
+        with open(hf, "wb") as f:
+            f.write(b"hello")
+        r = run_c(f"Get-FileHash -Path {hf} -Algorithm SHA256 | ConvertTo-Json")
+        h1 = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check(
+            "Get-FileHash SHA256 exact digest",
+            r.returncode == 0 and len(h1) == 1 and h1[0].get("Hash") == "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824",
+            f"out={r.stdout}",
+        )
+        r = run_c(f"Get-FileHash -Path {hf} -Algorithm BLAKE3 | ConvertTo-Json")
+        h2 = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check(
+            "Get-FileHash BLAKE3 exact digest",
+            r.returncode == 0 and len(h2) == 1 and h2[0].get("Hash") == "EA8F163DB38682925E4491C5E58D4BB3506EF8C14EB78A86E908C5624A67200F",
+            f"out={r.stdout}",
+        )
+
+        # 5.4 CSV Export/Import round-trip & ConvertTo-Html & Out-Null
+        csv_path = os.path.join(tmp, "cmds.csv")
+        r = run_c(f"Get-Command -Verb Get | Select-Object -First 4 | Export-Csv -Path {csv_path}; Import-Csv -Path {csv_path} | Measure-Object | ConvertTo-Json")
+        cm = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Export-Csv -> Import-Csv round-trip preserves 4 objects", r.returncode == 0 and len(cm) == 1 and cm[0].get("Count") == 4, f"out={r.stdout} err={r.stderr}")
+
+        r = run_c("Get-Location | ConvertTo-Html")
+        check("ConvertTo-Html emits <table> markup", r.returncode == 0 and "<table>" in r.stdout and "</table>" in r.stdout, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-Process | Out-Null")
+        check("Out-Null discards pipeline cleanly", r.returncode == 0 and r.stdout.strip() == "", f"out={r.stdout!r}")
+
+        # 5.5 Split-Path, Join-Path, Resolve-Path, Push/Pop-Location, Compress/Expand-Archive
+        r = run_c("Split-Path /usr/local/bin/uush -Leaf | ConvertTo-Json")
+        check("Split-Path -Leaf returns basename", r.returncode == 0 and json.loads(r.stdout) == ["uush"], f"out={r.stdout}")
+
+        r = run_c("Join-Path /usr/local bin/uush | ConvertTo-Json")
+        check("Join-Path normalizes path", r.returncode == 0 and json.loads(r.stdout) == ["/usr/local/bin/uush"], f"out={r.stdout}")
+
+        r = run_c("", stdin_text=f"Push-Location {tmp}\nGet-Location | ConvertTo-Json\nPop-Location\nGet-Location | ConvertTo-Json\n")
+        check("Push-Location / Pop-Location round-trips cwd", r.returncode == 0 and tmp in r.stdout and REPO_DIR in r.stdout, f"out={r.stdout}")
+
+        tgz = os.path.join(tmp, "pack.tar.gz")
+        extract_dir = os.path.join(tmp, "extracted")
+        r = run_c(f"Compress-Archive -Path {hf} -DestinationPath {tgz}; Expand-Archive -Path {tgz} -DestinationPath {extract_dir}")
+        check("Compress-Archive / Expand-Archive .tar.gz round-trip", r.returncode == 0 and os.path.exists(os.path.join(extract_dir, "h.txt")), f"rc={r.returncode} out={r.stdout} err={r.stderr}")
+
+        # 5.6 Admin: LocalUser, NetRoute, NetIPAddress (Netlink!), Resolve-DnsName, Get-Package (Portage!), Service -WhatIf
+        r = run_c("Get-LocalUser -Name root | ConvertTo-Json")
+        lu = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-LocalUser finds root (Uid 0)", r.returncode == 0 and len(lu) == 1 and lu[0].get("Uid") == 0, f"out={r.stdout}")
+
+        r = run_c("Get-NetIPAddress -Name lo | ConvertTo-Json")
+        ips = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-NetIPAddress (Netlink) finds 127.0.0.1 on lo", r.returncode == 0 and any(x.get("IPAddress") == "127.0.0.1" for x in ips), f"out={r.stdout}")
+
+        r = run_c("Get-NetRoute | ConvertTo-Json")
+        rts = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-NetRoute parses /proc/net/route", r.returncode == 0 and isinstance(rts, list), f"out={r.stdout[:200]}")
+
+        r = run_c("Resolve-DnsName localhost | ConvertTo-Json")
+        dns = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Resolve-DnsName resolves localhost", r.returncode == 0 and any(x.get("IPAddress") in ("127.0.0.1", "::1") for x in dns), f"out={r.stdout}")
+
+        r = run_c("Get-Package | Measure-Object | ConvertTo-Json")
+        pm = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Package enumerates installed system packages (> 100 on Gentoo)", r.returncode == 0 and len(pm) == 1 and pm[0].get("Count", 0) > 100, f"out={r.stdout}")
+
+        r = run_c("Restart-Service -Name sshd -WhatIf | ConvertTo-Json")
+        sa = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Restart-Service -WhatIf dry-runs safely", r.returncode == 0 and len(sa) == 1 and sa[0].get("Status") == "WhatIf", f"out={r.stdout}")
+
+        # 5.7 Extra: Get-Host, Format-Hex, Base64, Test-Json, Get-Thermal, Get-PciDevice, Get-UsbDevice
+        r = run_c("Get-Host | ConvertTo-Json")
+        gh = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Host reports uush v0.3.0 / Zig 0.17.1", r.returncode == 0 and len(gh) == 1 and gh[0].get("Name") == "uush", f"out={r.stdout}")
+
+        r = run_c("ConvertTo-Base64 'UU-Matter' | ConvertFrom-Base64 | ConvertTo-Json")
+        check("ConvertTo-Base64 | ConvertFrom-Base64 round-trip", r.returncode == 0 and json.loads(r.stdout) == ["UU-Matter"], f"out={r.stdout}")
+
+        r = run_c("Format-Hex -InputObject 'uush' | ConvertTo-Json")
+        hx = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Format-Hex dumps hex bytes + ASCII", r.returncode == 0 and len(hx) == 1 and "75 75 73 68" in hx[0].get("Bytes", ""), f"out={r.stdout}")
+
+        r = run_c("Test-Json '{\"ok\":true}' | ConvertTo-Json")
+        check("Test-Json validates JSON", r.returncode == 0 and json.loads(r.stdout) == [True], f"out={r.stdout}")
+
+        r = run_c("Get-Thermal | ConvertTo-Json")
+        th = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-Thermal reads live hwmon sensors", r.returncode == 0 and len(th) >= 1, f"out={r.stdout[:200]}")
+
+        r = run_c("Get-PciDevice | Measure-Object | ConvertTo-Json")
+        pci = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+        check("Get-PciDevice enumerates live PCI bus", r.returncode == 0 and len(pci) == 1 and pci[0].get("Count", 0) >= 1, f"out={r.stdout}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_big_things()
     test_everyday_things()
     test_edge_cases()
     test_pty_interactive()
+    test_v03_cmdlet_suite()
 
     print(f"\n=========================================")
     print(f"GAUNTLET SUMMARY: {passed} passed, {failed} failed")

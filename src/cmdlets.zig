@@ -4,6 +4,10 @@ const types = @import("types.zig");
 const parser = @import("parser.zig");
 const providers_sys = @import("providers_sys.zig");
 const providers_fs = @import("providers_fs.zig");
+const providers_util = @import("providers_util.zig");
+const providers_path = @import("providers_path.zig");
+const providers_admin = @import("providers_admin.zig");
+const providers_extra = @import("providers_extra.zig");
 const lang = @import("lang.zig");
 
 const Value = types.Value;
@@ -17,6 +21,7 @@ pub const ExecContext = struct {
     io: Io,
     environ: *const std.process.Environ.Map,
     vars: *lang.VarStore,
+    loc_stack: *providers_path.LocationStack,
 };
 
 // --- Core Reflected Type Descriptors ---
@@ -252,17 +257,33 @@ pub const registry_cmdlets = [_]CmdletInfo{
         .output_type = .null_val,
         .example = "Clear-Host",
     },
+    .{
+        .verb = .Write,
+        .noun = "Warning",
+        .full_name = "Write-Warning",
+        .aliases = &.{"warn"},
+        .summary = "Writes a structured WARNING diagnostic message to stderr without polluting the pipeline.",
+        .params = &.{
+            .{ .name = "Message", .short = 'm', .type_name = "String", .required = true, .positional = 0, .doc = "Warning message text" },
+        },
+        .output_type = .null_val,
+        .example = "Write-Warning 'Low disk space'",
+    },
 };
 
-/// Unified Reflection Registry across all built-in modules.
+/// Unified Reflection Registry across all built-in modules (100 cmdlets across 8 modules).
 pub const all_cmdlet_lists = [_][]const CmdletInfo{
     &registry_cmdlets,
     &providers_sys.sys_cmdlets,
     &providers_fs.fs_cmdlets,
     &lang.lang_cmdlets,
+    &providers_util.util_cmdlets,
+    &providers_path.path_cmdlets,
+    &providers_admin.admin_cmdlets,
+    &providers_extra.extra_cmdlets,
 };
 
-/// Unified TypeInfo catalog for `$_.` and `-Property` reflection & completion.
+/// Unified TypeInfo catalog for `$_.` and `-Property` reflection & completion (43 types).
 pub const all_type_infos = [_]*const TypeInfo{
     &cmdlet_type,
     &member_type,
@@ -282,6 +303,31 @@ pub const all_type_infos = [_]*const TypeInfo{
     &lang.variable_type,
     &lang.measure_type,
     &lang.group_type,
+    &providers_util.date_time_type,
+    &providers_util.file_hash_type,
+    &providers_util.compare_result_type,
+    &providers_util.uptime_type,
+    &providers_path.archive_result_type,
+    &providers_path.history_entry_type,
+    &providers_admin.local_user_type,
+    &providers_admin.local_group_type,
+    &providers_admin.net_route_type,
+    &providers_admin.net_ip_address_type,
+    &providers_admin.net_test_result_type,
+    &providers_admin.dns_record_type,
+    &providers_admin.web_response_type,
+    &providers_admin.package_type,
+    &providers_admin.service_action_type,
+    &providers_admin.module_info_type,
+    &providers_admin.alias_info_type,
+    &providers_extra.host_info_type,
+    &providers_extra.time_zone_type,
+    &providers_extra.battery_type,
+    &providers_extra.thermal_sensor_type,
+    &providers_extra.pci_device_type,
+    &providers_extra.usb_device_type,
+    &providers_extra.started_process_type,
+    &providers_extra.hex_line_type,
 };
 
 pub fn findCmdlet(name: []const u8) ?*const CmdletInfo {
@@ -320,9 +366,15 @@ pub fn executeCmdlet(
         std.ascii.eqlIgnoreCase(info.full_name, "Where-Object") or
         std.ascii.eqlIgnoreCase(info.full_name, "Sort-Object") or
         std.ascii.eqlIgnoreCase(info.full_name, "Select-Object") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-Unique") or
         std.ascii.eqlIgnoreCase(info.full_name, "Format-Table") or
         std.ascii.eqlIgnoreCase(info.full_name, "Format-List") or
         std.ascii.eqlIgnoreCase(info.full_name, "ConvertTo-Json") or
+        std.ascii.eqlIgnoreCase(info.full_name, "ConvertTo-Csv") or
+        std.ascii.eqlIgnoreCase(info.full_name, "ConvertTo-Html") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Export-Csv") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Out-File") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Out-String") or
         std.ascii.eqlIgnoreCase(info.full_name, "Tee-Object");
     if (!preserves_shape) {
         result.selected_props = &.{};
@@ -338,6 +390,22 @@ pub fn executeCmdlet(
         return;
     }
     if (try lang.execute(ctx.allocator, ctx.io, ctx.vars, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_util.execute(ctx.allocator, ctx.io, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_path.execute(ctx.allocator, ctx.io, ctx.environ, ctx.loc_stack, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_admin.execute(ctx.allocator, ctx.io, &all_cmdlet_lists, info.full_name, args, input)) |vals| {
+        result.values = vals;
+        return;
+    }
+    if (try providers_extra.execute(ctx.allocator, ctx.io, ctx.environ, info.full_name, args, input)) |vals| {
         result.values = vals;
         return;
     }
@@ -378,6 +446,10 @@ pub fn executeCmdlet(
         var w = Io.File.Writer.init(.stdout(), ctx.io, &buf);
         try w.interface.writeAll("\x1b[2J\x1b[H");
         try w.interface.flush();
+        result.values = &.{};
+    } else if (std.ascii.eqlIgnoreCase(info.full_name, "Write-Warning")) {
+        const msg = getParamValue(args, "Message", 'm') orelse firstPositional(args) orelse "";
+        std.debug.print("WARNING: {s}\n", .{msg});
         result.values = &.{};
     }
 }
@@ -824,7 +896,10 @@ fn cmdSortObject(ctx: *ExecContext, args: []const Arg, input: []const Value) ![]
     return items;
 }
 
-test "unified reflection registry finds core, sys, fs, and lang cmdlets" {
+test "unified reflection registry exposes 100 cmdlets across all 8 modules" {
+    var total: usize = 0;
+    for (all_cmdlet_lists) |list| total += list.len;
+    try std.testing.expectEqual(@as(usize, 100), total);
     try std.testing.expect(findCmdlet("get-process") != null);
     try std.testing.expect(findCmdlet("Get-NetAdapter") != null);
     try std.testing.expect(findCmdlet("Get-Service") != null);
@@ -832,7 +907,14 @@ test "unified reflection registry finds core, sys, fs, and lang cmdlets" {
     try std.testing.expect(findCmdlet("Select-String") != null);
     try std.testing.expect(findCmdlet("Measure-Object") != null);
     try std.testing.expect(findCmdlet("ConvertFrom-Json") != null);
-    try std.testing.expect(findCmdlet("gsv") != null);
-    try std.testing.expect(findCmdlet("from-json") != null);
+    try std.testing.expect(findCmdlet("Get-FileHash") != null);
+    try std.testing.expect(findCmdlet("ConvertFrom-Csv") != null);
+    try std.testing.expect(findCmdlet("Push-Location") != null);
+    try std.testing.expect(findCmdlet("Get-Package") != null);
+    try std.testing.expect(findCmdlet("Get-NetIPAddress") != null);
+    try std.testing.expect(findCmdlet("Format-Hex") != null);
+    try std.testing.expect(findCmdlet("Get-Thermal") != null);
+    try std.testing.expect(findCmdlet("Get-Alias") != null);
+    try std.testing.expect(findCmdlet("Write-Warning") != null);
     try std.testing.expect(findCmdlet("does-not-exist") == null);
 }

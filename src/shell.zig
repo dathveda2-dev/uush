@@ -4,11 +4,12 @@ const types = @import("types.zig");
 const parser = @import("parser.zig");
 const cmdlets = @import("cmdlets.zig");
 const providers_fs = @import("providers_fs.zig");
+const providers_path = @import("providers_path.zig");
 const lang = @import("lang.zig");
 const ux = @import("ux.zig");
 const format = @import("format.zig");
 
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 pub const repo_url = "https://github.com/dathveda2-dev/uush";
 
 pub const Shell = struct {
@@ -16,6 +17,7 @@ pub const Shell = struct {
     environ: *const std.process.Environ.Map,
     arena: std.heap.ArenaAllocator,
     vars: lang.VarStore,
+    loc_stack: providers_path.LocationStack,
     use_color: bool,
     last_exit_code: u8 = 0,
 
@@ -26,11 +28,13 @@ pub const Shell = struct {
             .environ = environ,
             .arena = std.heap.ArenaAllocator.init(backing),
             .vars = lang.VarStore.init(backing),
+            .loc_stack = providers_path.LocationStack.init(backing),
             .use_color = is_tty and !no_color,
         };
     }
 
     pub fn deinit(self: *Shell) void {
+        self.loc_stack.deinit();
         self.vars.deinit();
         self.arena.deinit();
     }
@@ -285,6 +289,7 @@ pub const Shell = struct {
             .io = self.io,
             .environ = self.environ,
             .vars = &self.vars,
+            .loc_stack = &self.loc_stack,
         };
         var result: types.PipelineResult = .{};
 
@@ -585,6 +590,8 @@ fn resolveStageCmdlet(stage: parser.Stage) ?*const types.CmdletInfo {
 
     // Never fall back to external for pure shell state / pipeline builtins
     if (std.ascii.eqlIgnoreCase(info.full_name, "Set-Location") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Push-Location") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Pop-Location") or
         std.ascii.eqlIgnoreCase(info.full_name, "Where-Object") or
         std.ascii.eqlIgnoreCase(info.full_name, "Select-Object") or
         std.ascii.eqlIgnoreCase(info.full_name, "ForEach-Object") or
@@ -592,7 +599,9 @@ fn resolveStageCmdlet(stage: parser.Stage) ?*const types.CmdletInfo {
         std.ascii.eqlIgnoreCase(info.full_name, "Group-Object") or
         std.ascii.eqlIgnoreCase(info.full_name, "Get-Command") or
         std.ascii.eqlIgnoreCase(info.full_name, "Get-Member") or
-        std.ascii.eqlIgnoreCase(info.full_name, "Get-Help"))
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-Help") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-Alias") or
+        std.ascii.eqlIgnoreCase(info.full_name, "Get-Module"))
     {
         return info;
     }
