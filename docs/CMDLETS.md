@@ -826,7 +826,7 @@ Get-ShellStats
 
 | Cmdlet | Aliases | Parameters | Output Type | Summary |
 | --- | --- | --- | --- | --- |
-| `Set-Prompt` | `sprompt` | -Starship &lt;Switch&gt;, -OhMyPosh &lt;Switch&gt;, -Builtin &lt;Switch&gt;, -Auto &lt;Switch&gt;, -Command &lt;String&gt;, -RightCommand &lt;String&gt;, -Config &lt;String&gt;, -Osc133 &lt;String&gt;, -Osc7 &lt;String&gt;, -Banner &lt;String&gt; | `custom` | Configures the prompt engine (Starship, Oh-My-Posh, builtin, auto, or custom) and OSC markers. |
+| `Set-Prompt` | `sprompt` | -Starship &lt;Switch&gt;, -OhMyPosh &lt;Switch&gt;, -Builtin &lt;Switch&gt;, -Auto &lt;Switch&gt;, -Command &lt;String&gt;, -RightCommand &lt;String&gt;, -Config &lt;String&gt;, -Osc133 &lt;String&gt;, -Osc7 &lt;String&gt;, -DarkMatter &lt;String&gt;, -Banner &lt;String&gt; | `custom` | Configures the prompt engine (Starship, Oh-My-Posh, builtin, auto, or custom) and OSC markers. |
 | `Get-Prompt` | `gprompt` | — | `custom` | Displays the active prompt engine mode and terminal integration settings. |
 | `Set-Alias` | `alias`, `sal` | -Name &lt;String&gt;, -Value &lt;String&gt; | `custom` | Defines or lists persistent user command aliases (supports POSIX name=value). |
 | `Remove-Alias` | `unalias`, `ral` | -Name &lt;String&gt; | `null_val` | Removes a user-defined command alias. |

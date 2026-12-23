@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const build_options = @import("build_options");
 const types = @import("types.zig");
 const parser = @import("parser.zig");
 const cmdlets = @import("cmdlets.zig");
@@ -8,11 +9,12 @@ const providers_path = @import("providers_path.zig");
 const lang = @import("lang.zig");
 const control = @import("control.zig");
 const ricing = @import("ricing.zig");
+const update = @import("update.zig");
 const ux = @import("ux.zig");
 const format = @import("format.zig");
 
-pub const version = "0.6.0";
-pub const repo_url = "https://github.com/dathveda2-dev/uush";
+pub const version = build_options.version;
+pub const repo_url = update.repo_url;
 
 var g_interrupted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
@@ -112,42 +114,7 @@ pub const Shell = struct {
     }
 
     pub fn printBanner(self: *Shell, writer: *Io.Writer) !void {
-        const lines = [_][]const u8{
-            "uush (UU-Shell) v" ++ version ++ " - Linux-native object shell (Zig 0.17.1)",
-            "Check out source & releases at:",
-            "  " ++ repo_url,
-        };
-        if (self.use_color) {
-            const term_cols = format.getTerminalCols() orelse 80;
-            var box_w: usize = 0;
-            for (lines) |l| {
-                const w = ux.visualWidth(l) + 2;
-                if (w > box_w) box_w = w;
-            }
-            if (box_w > term_cols) box_w = term_cols;
-
-            for (lines) |l| {
-                try writer.writeAll(format.Ansi.banner_bg);
-                if (box_w > 2) {
-                    try writer.writeByte(' ');
-                    const max_text = box_w - 2;
-                    const shown = if (l.len > max_text) l[0..max_text] else l;
-                    try writer.writeAll(shown);
-                    const vis = ux.visualWidth(shown);
-                    var pad: usize = 1 + vis;
-                    while (pad < box_w) : (pad += 1) try writer.writeByte(' ');
-                }
-                try writer.writeAll(format.Ansi.reset);
-                try writer.writeByte('\n');
-            }
-            try writer.writeByte('\n');
-        } else {
-            try writer.print(
-                "uush (UU-Shell) v{s} - Linux-native object shell (Zig 0.17.1)\nCheck out source & releases at:\n  {s}\n\n",
-                .{ version, repo_url },
-            );
-        }
-        try writer.flush();
+        try update.checkAndNotify(self.backing, self.io, self.environ, version, self.use_color, writer);
     }
 
     pub fn emitPrePromptSequences(self: *Shell, writer: *Io.Writer) !void {
@@ -447,14 +414,17 @@ pub const Shell = struct {
             return .{ .exit_code = code, .handled = false };
         }
 
-        // Fast-path: true live streaming for `Get-ChildItem -Recurse` (lists along the way in O(depth) RAM!)
+        // Fast-path: direct bare-metal engine for `Get-ChildItem` (both recursive streaming and flat listing!)
         if (render_output and seg_kinds[0] == .cmdlet) {
             const first_info = seg_cmdlets[0].?;
             if (std.ascii.eqlIgnoreCase(first_info.full_name, "Get-ChildItem") and
-                providers_fs.isRecurseArgs(seg_stages[0].args) and
                 isStreamableChildItemPipeline(seg_cmdlets[1..], seg_stages[1..]))
             {
-                return try self.runStreamingGetChildItem(a, seg_stages, seg_cmdlets, stdout);
+                const is_rec = providers_fs.isRecurseArgs(seg_stages[0].args);
+                const needs_dm_osc = !is_rec and self.use_color and self.prompt_cfg.darkmatter_osc;
+                if (!needs_dm_osc) {
+                    return try self.runStreamingGetChildItem(a, seg_stages, seg_cmdlets, stdout, is_rec);
+                }
             }
         }
 
@@ -517,6 +487,10 @@ pub const Shell = struct {
 
         if (render_output) {
             try format.renderResult(a, stdout, result, self.use_color);
+            if (self.use_color and self.prompt_cfg.darkmatter_osc) {
+                format.emitDarkMatterOsc(a, stdout, result) catch {};
+                stdout.flush() catch {};
+            }
         }
         return result;
     }
@@ -688,6 +662,7 @@ pub const Shell = struct {
         stages: []const parser.Stage,
         stage_cmdlets: []const ?*const types.CmdletInfo,
         stdout: *Io.Writer,
+        is_recurse: bool,
     ) !types.PipelineResult {
         var filters: std.ArrayList([]const u8) = .empty;
         var limit_first: ?usize = null;
@@ -728,170 +703,59 @@ pub const Shell = struct {
         _ = std.os.linux.sigaction(.INT, &sa, &old_sa);
         defer _ = std.os.linux.sigaction(.INT, &old_sa, null);
 
-        const StreamCtx = struct {
-            allocator: std.mem.Allocator,
-            vars: *const lang.VarStore,
-            stdout: *Io.Writer,
+        stdout.flush() catch {};
+
+        const FilterBridge = struct {
             filters: []const []const u8,
-            limit_first: ?usize,
-            use_color: bool,
-            use_json: bool,
-            term_cols: ?usize,
-            emitted: usize = 0,
-            header_printed: bool = false,
-            broken_pipe: bool = false,
+            vars: *const lang.VarStore,
 
-            fn emit(raw_ptr: *anyopaque, val: types.Value) anyerror!bool {
-                const self_ctx: *@This() = @ptrCast(@alignCast(raw_ptr));
-                if (g_interrupted.load(.acquire)) return false;
-
-                var scratch = std.heap.ArenaAllocator.init(self_ctx.allocator);
-                defer scratch.deinit();
-                const sa_alloc = scratch.allocator();
-
-                for (self_ctx.filters) |flt| {
-                    if (!(try lang.evalExpr(sa_alloc, flt, val, self_ctx.vars))) {
-                        return true;
-                    }
-                }
-
-                if (self_ctx.use_json) {
-                    if (!self_ctx.header_printed) {
-                        self_ctx.stdout.writeByte('[') catch {
-                            self_ctx.broken_pipe = true;
-                            return false;
-                        };
-                        self_ctx.header_printed = true;
-                    } else {
-                        self_ctx.stdout.writeByte(',') catch {
-                            self_ctx.broken_pipe = true;
-                            return false;
-                        };
-                    }
-                    const one = [_]types.Value{val};
-                    var aw: Io.Writer.Allocating = .init(sa_alloc);
-                    defer aw.deinit();
-                    try format.renderResult(sa_alloc, &aw.writer, .{
-                        .values = &one,
-                        .output_mode = .json,
-                    }, false);
-                    const s = std.mem.trim(u8, aw.written(), " \r\n");
-                    const inner = if (s.len >= 2 and s[0] == '[' and s[s.len - 1] == ']') s[1 .. s.len - 1] else s;
-                    self_ctx.stdout.writeAll(inner) catch {
-                        self_ctx.broken_pipe = true;
+            fn eval(raw_ptr: *anyopaque, arena: std.mem.Allocator, val: types.Value) anyerror!bool {
+                const self_fb: *@This() = @ptrCast(@alignCast(raw_ptr));
+                for (self_fb.filters) |flt| {
+                    if (!(try lang.evalExpr(arena, flt, val, self_fb.vars))) {
                         return false;
-                    };
-                } else {
-                    if (!self_ctx.header_printed) {
-                        self_ctx.printHeader() catch {
-                            self_ctx.broken_pipe = true;
-                            return false;
-                        };
-                        self_ctx.header_printed = true;
                     }
-                    self_ctx.printRow(sa_alloc, val) catch {
-                        self_ctx.broken_pipe = true;
-                        return false;
-                    };
-                }
-
-                self_ctx.stdout.flush() catch {
-                    self_ctx.broken_pipe = true;
-                    return false;
-                };
-
-                self_ctx.emitted += 1;
-                if (self_ctx.limit_first) |lim| {
-                    if (self_ctx.emitted >= lim) return false;
                 }
                 return true;
             }
 
-            fn printHeader(self_ctx: *@This()) !void {
-                if (self_ctx.use_color) try self_ctx.stdout.writeAll(format.Ansi.bold ++ format.Ansi.uu_violet);
-                try self_ctx.stdout.writeAll("Kind       SizeBytes  Path");
-                if (self_ctx.use_color) try self_ctx.stdout.writeAll(format.Ansi.reset);
-                try self_ctx.stdout.writeByte('\n');
-
-                if (self_ctx.use_color) {
-                    try self_ctx.stdout.writeAll(format.Ansi.dim);
-                    try self_ctx.stdout.writeAll("─────────  ─────────  ────────────────────────");
-                    try self_ctx.stdout.writeAll(format.Ansi.reset);
-                } else {
-                    try self_ctx.stdout.writeAll("---------  ---------  ------------------------");
-                }
-                try self_ctx.stdout.writeByte('\n');
-            }
-
-            fn printRow(self_ctx: *@This(), sa_alloc: std.mem.Allocator, val: types.Value) !void {
-                if (val != .object) return;
-                const obj = val.object;
-                const kind = if (obj.getField("Kind")) |v| try v.formatValue(sa_alloc) else "";
-                const size_bytes: u64 = if (obj.getField("SizeBytes")) |v| switch (v) {
-                    .uint_val => |u| u,
-                    else => 0,
-                } else 0;
-                const size_str = try types.formatBytes(sa_alloc, size_bytes);
-                const path = if (obj.getField("Path")) |v| try v.formatValue(sa_alloc) else "";
-
-                const is_dir = std.ascii.eqlIgnoreCase(kind, "directory");
-                if (self_ctx.use_color and is_dir) try self_ctx.stdout.writeAll(format.Ansi.cyan);
-                const k_shown = if (kind.len > 9) kind[0..9] else kind;
-                try self_ctx.stdout.writeAll(k_shown);
-                if (self_ctx.use_color and is_dir) try self_ctx.stdout.writeAll(format.Ansi.reset);
-                var pad: usize = k_shown.len;
-                while (pad < 9) : (pad += 1) try self_ctx.stdout.writeByte(' ');
-                try self_ctx.stdout.writeAll("  ");
-
-                if (size_str.len < 9) {
-                    var sp: usize = size_str.len;
-                    while (sp < 9) : (sp += 1) try self_ctx.stdout.writeByte(' ');
-                }
-                try self_ctx.stdout.writeAll(size_str);
-                try self_ctx.stdout.writeAll("  ");
-
-                if (self_ctx.term_cols) |tc| {
-                    const prefix_w: usize = 9 + 2 + @max(size_str.len, 9) + 2;
-                    const max_path = tc -| prefix_w;
-                    if (max_path >= 2 and path.len > max_path) {
-                        try self_ctx.stdout.writeAll(path[0 .. max_path - 1]);
-                        try self_ctx.stdout.writeAll("…");
-                    } else {
-                        try self_ctx.stdout.writeAll(path);
+            fn needsSize(flts: []const []const u8) bool {
+                for (flts) |flt| {
+                    var i: usize = 0;
+                    while (i + 4 <= flt.len) : (i += 1) {
+                        if (std.ascii.eqlIgnoreCase(flt[i .. i + 4], "size")) return true;
                     }
-                } else {
-                    try self_ctx.stdout.writeAll(path);
                 }
-                try self_ctx.stdout.writeByte('\n');
+                return false;
             }
         };
 
-        var sctx: StreamCtx = .{
-            .allocator = std.heap.page_allocator,
-            .vars = &self.vars,
-            .stdout = stdout,
+        var filter_bridge: FilterBridge = .{
             .filters = filters.items,
-            .limit_first = limit_first,
+            .vars = &self.vars,
+        };
+
+        const fast_cfg: providers_fs.FastStreamConfig = .{
+            .args = stages[0].args,
             .use_color = self.use_color,
             .use_json = use_json,
             .term_cols = format.getTerminalCols(),
+            .limit_first = limit_first,
+            .filter_ctx = if (filters.items.len > 0) &filter_bridge else null,
+            .filter_fn = if (filters.items.len > 0) FilterBridge.eval else null,
+            .filter_needs_size = FilterBridge.needsSize(filters.items),
+            .interrupted = &g_interrupted,
         };
 
-        providers_fs.streamGetChildItem(std.heap.page_allocator, self.io, stages[0].args, &sctx, StreamCtx.emit) catch |err| {
+        const stream_res = (if (is_recurse)
+            providers_fs.parallelStreamChildItem(self.io, fast_cfg)
+        else
+            providers_fs.fastFlatChildItem(self.io, fast_cfg)) catch |err| {
             std.debug.print("uush: Get-ChildItem: {s}\n", .{control.formatError(err)});
             return .{ .exit_code = 1, .handled = true };
         };
 
-        if (use_json) {
-            if (!sctx.header_printed) {
-                stdout.writeAll("[]\n") catch {};
-            } else {
-                stdout.writeAll("]\n") catch {};
-            }
-            stdout.flush() catch {};
-        }
-
-        if (g_interrupted.load(.acquire)) {
+        if (stream_res.interrupted or g_interrupted.load(.acquire)) {
             return .{ .exit_code = 130, .handled = true };
         }
         return .{ .exit_code = 0, .handled = true };

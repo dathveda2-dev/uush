@@ -20,6 +20,7 @@ pub const providers_pscompat = @import("providers_pscompat.zig");
 pub const lang = @import("lang.zig");
 pub const cmdlets = @import("cmdlets.zig");
 pub const format = @import("format.zig");
+pub const update = @import("update.zig");
 pub const ux = @import("ux.zig");
 pub const shell = @import("shell.zig");
 
@@ -46,5 +47,6 @@ test {
     _ = lang;
     _ = cmdlets;
     _ = format;
+    _ = update;
     _ = ux;
 }

@@ -437,6 +437,146 @@ fn containsIgnoreCase(list: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// Emits a bounded, framed DarkMatter Object Protocol sequence:
+/// `\x1b]7337;obj;<compact-json>\x07`
+/// Only emits when the pipeline contains structured `Value.object` items.
+/// All control characters (< 0x20, including BEL and ESC) are JSON-escaped,
+/// guaranteeing framing safety.
+pub fn emitDarkMatterOsc(
+    allocator: std.mem.Allocator,
+    writer: *Io.Writer,
+    result: types.PipelineResult,
+) !void {
+    if (result.values.len == 0 or allScalars(result.values)) return;
+
+    var first_obj: ?types.Object = null;
+    for (result.values) |v| {
+        if (v == .object) {
+            first_obj = v.object;
+            break;
+        }
+    }
+    const obj0 = first_obj orelse return;
+
+    // Build ordered column list: resolved default/selected columns first,
+    // followed by any remaining object properties (capped at 24 columns).
+    const primary_cols = try resolveColumns(allocator, result.values[0], result.selected_props);
+    var all_cols: std.ArrayList([]const u8) = .empty;
+    defer all_cols.deinit(allocator);
+    for (primary_cols) |c| {
+        if (all_cols.items.len >= 24) break;
+        if (!containsIgnoreCase(all_cols.items, c)) {
+            try all_cols.append(allocator, c);
+        }
+    }
+    const default_col_count = all_cols.items.len;
+    if (result.selected_props.len == 0) {
+        for (obj0.fields) |f| {
+            if (all_cols.items.len >= 24) break;
+            if (!containsIgnoreCase(all_cols.items, f.name)) {
+                try all_cols.append(allocator, f.name);
+            }
+        }
+    }
+    if (all_cols.items.len == 0) return;
+
+    const max_rows: usize = 256;
+    const max_payload_bytes: usize = 120 * 1024;
+
+    var rows_buf: Io.Writer.Allocating = .init(allocator);
+    defer rows_buf.deinit();
+    var emitted_rows: usize = 0;
+    var truncated = false;
+
+    for (result.values) |val| {
+        if (emitted_rows >= max_rows) {
+            truncated = true;
+            break;
+        }
+        var row_buf: Io.Writer.Allocating = .init(allocator);
+        defer row_buf.deinit();
+        const rw = &row_buf.writer;
+        if (emitted_rows > 0) try rw.writeByte(',');
+        try rw.writeByte('[');
+        for (all_cols.items, 0..) |col, c| {
+            if (c > 0) try rw.writeByte(',');
+            const cell = if (val == .object) blk: {
+                const fv = val.object.getField(col) orelse Value.null_val;
+                if (std.ascii.endsWithIgnoreCase(col, "Bytes") and fv == .uint_val) {
+                    break :blk try types.formatBytes(allocator, fv.uint_val);
+                }
+                break :blk try fv.formatValue(allocator);
+            } else try val.formatValue(allocator);
+            try writeJsonString(rw, cell);
+        }
+        try rw.writeByte(']');
+
+        if (rows_buf.written().len + row_buf.written().len > max_payload_bytes) {
+            truncated = true;
+            break;
+        }
+        try rows_buf.writer.writeAll(row_buf.written());
+        emitted_rows += 1;
+    }
+
+    var frame: Io.Writer.Allocating = .init(allocator);
+    defer frame.deinit();
+    const fw = &frame.writer;
+    try fw.writeAll("\x1b]7337;obj;{\"type\":");
+    try writeJsonString(fw, obj0.type_info.name);
+    try fw.print(",\"total\":{d},\"default_cols\":{d},\"truncated\":{s},\"cols\":[", .{
+        result.values.len,
+        default_col_count,
+        if (truncated) "true" else "false",
+    });
+    for (all_cols.items, 0..) |col, c| {
+        if (c > 0) try fw.writeByte(',');
+        try writeJsonString(fw, col);
+    }
+    try fw.writeAll("],\"rows\":[");
+    try fw.writeAll(rows_buf.written());
+    try fw.writeAll("]}\x07");
+
+    try writer.writeAll(frame.written());
+}
+
+test "emitDarkMatterOsc frames structured objects and escapes control bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const type_info = types.TypeInfo{
+        .id = .custom,
+        .name = "Linux.TestItem",
+        .summary = "test",
+        .default_props = &.{ "Name", "SizeBytes" },
+        .properties = &.{},
+    };
+    const fields = [_]types.Field{
+        .{ .name = "Name", .value = .{ .string = "alpha\x07\x1b" } },
+        .{ .name = "SizeBytes", .value = .{ .uint_val = 2048 } },
+        .{ .name = "Extra", .value = .{ .string = "hidden-detail" } },
+    };
+    const values = [_]Value{
+        .{ .object = .{ .type_info = &type_info, .fields = &fields } },
+    };
+
+    var aw: Io.Writer.Allocating = .init(a);
+    try emitDarkMatterOsc(a, &aw.writer, .{ .values = &values });
+    const out = aw.written();
+
+    try std.testing.expect(std.mem.startsWith(u8, out, "\x1b]7337;obj;"));
+    try std.testing.expect(std.mem.endsWith(u8, out, "\x07"));
+    // Interior must not contain raw BEL or ESC
+    const interior = out["\x1b]7337;obj;".len .. out.len - 1];
+    try std.testing.expect(std.mem.indexOfScalar(u8, interior, 0x07) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, interior, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOf(u8, interior, "\"type\":\"Linux.TestItem\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, interior, "\"default_cols\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, interior, "\"Extra\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, interior, "2.0 KiB") != null);
+}
+
 test "renderTableWithWidth fits strictly within 60 cols with no trailing spaces" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

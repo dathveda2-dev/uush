@@ -43,6 +43,9 @@ pub fn main(init: std.process.Init) !void {
             );
             try stdout.flush();
             return;
+        } else if (std.mem.eql(u8, arg, "--check-update-bg")) {
+            uush.update.runBackgroundCheck(alloc, io, init.environ_map);
+            return;
         } else if (std.mem.eql(u8, arg, "-q") or std.mem.eql(u8, arg, "--no-banner")) {
             no_banner = true;
         } else if (std.mem.eql(u8, arg, "--no-rc")) {

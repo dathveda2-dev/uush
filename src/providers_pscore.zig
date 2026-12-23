@@ -397,7 +397,7 @@ fn cmdGetVersion(
     }
 
     const fields = try allocator.alloc(Field, 6);
-    fields[0] = .{ .name = "Version", .value = .{ .string = "0.6.0" } };
+    fields[0] = .{ .name = "Version", .value = .{ .string = "0.7.0" } };
     fields[1] = .{ .name = "ZigVersion", .value = .{ .string = "0.17.1" } };
     fields[2] = .{ .name = "Platform", .value = .{ .string = "Linux" } };
     fields[3] = .{ .name = "Arch", .value = .{ .string = @tagName(builtin.cpu.arch) } };
@@ -705,7 +705,7 @@ test "Get-Version returns expected metadata and aliases" {
         const obj = res[0].object;
         try std.testing.expectEqual(types.TypeId.ps_version, obj.type_info.id);
         try std.testing.expectEqualStrings("Uush.Version", obj.type_info.name);
-        try std.testing.expectEqualStrings("0.6.0", obj.getField("Version").?.string);
+        try std.testing.expectEqualStrings("0.7.0", obj.getField("Version").?.string);
         try std.testing.expectEqualStrings("0.17.1", obj.getField("ZigVersion").?.string);
         try std.testing.expectEqualStrings("Linux", obj.getField("Platform").?.string);
         try std.testing.expectEqualStrings(@tagName(builtin.cpu.arch), obj.getField("Arch").?.string);

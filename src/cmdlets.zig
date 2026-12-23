@@ -286,7 +286,7 @@ pub const registry_cmdlets = [_]CmdletInfo{
     },
 };
 
-/// Unified Reflection Registry across all built-in modules (207 cmdlets across 17 modules).
+/// Unified Reflection Registry across all built-in modules (208 cmdlets across 17 modules).
 pub const all_cmdlet_lists = [_][]const CmdletInfo{
     &registry_cmdlets,
     &providers_sys.sys_cmdlets,
@@ -1126,7 +1126,7 @@ test "unified reflection registry exposes 200 cmdlets with zero name/alias colli
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 207), total);
+    try std.testing.expectEqual(@as(usize, 208), total);
     try std.testing.expect(findCmdlet("Set-Prompt") != null);
     try std.testing.expect(findCmdlet("Set-Alias") != null);
     try std.testing.expect(findCmdlet("export") != null);

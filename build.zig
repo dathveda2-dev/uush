@@ -7,10 +7,17 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const is_release = optimize != .debug;
 
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    const options_mod = options.createModule();
+
     const mod = b.addModule("uush", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "build_options", .module = options_mod },
+        },
     });
 
     const exe = b.addExecutable(.{
@@ -19,11 +26,12 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .single_threaded = true,
+            .single_threaded = false,
             .strip = is_release,
             .omit_frame_pointer = is_release,
             .imports = &.{
                 .{ .name = "uush", .module = mod },
+                .{ .name = "build_options", .module = options_mod },
             },
         }),
     });

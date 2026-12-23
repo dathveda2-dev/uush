@@ -1,9 +1,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const build_options = @import("build_options");
 const types = @import("types.zig");
 const parser = @import("parser.zig");
 const format = @import("format.zig");
+const update = @import("update.zig");
 
 const Value = types.Value;
 const Field = types.Field;
@@ -18,13 +20,14 @@ pub const prompt_info_type: TypeInfo = .{
     .id = .custom,
     .name = "Uush.PromptConfig",
     .summary = "Active uush prompt engine configuration and terminal integration toggles.",
-    .default_props = &.{ "Mode", "StarshipDetected", "CustomCommand", "Osc133", "Osc7", "Banner" },
+    .default_props = &.{ "Mode", "StarshipDetected", "CustomCommand", "Osc133", "Osc7", "DarkMatter", "Banner" },
     .properties = &.{
         .{ .name = "Mode", .type_name = "String", .doc = "Configured prompt mode (auto, builtin, starship, oh-my-posh, custom)" },
         .{ .name = "StarshipDetected", .type_name = "Bool", .doc = "Whether the starship binary was found in $PATH" },
         .{ .name = "CustomCommand", .type_name = "String", .doc = "Custom prompt command template when mode is custom" },
         .{ .name = "Osc133", .type_name = "Bool", .doc = "Emit OSC 133 semantic prompt/command markers" },
         .{ .name = "Osc7", .type_name = "Bool", .doc = "Emit OSC 7 current working directory notifications" },
+        .{ .name = "DarkMatter", .type_name = "Bool", .doc = "Emit OSC 7337 structured object frames for DarkMatter terminal" },
         .{ .name = "Banner", .type_name = "Bool", .doc = "Show startup banner in interactive sessions" },
     },
 };
@@ -62,11 +65,26 @@ pub const zoxide_entry_type: TypeInfo = .{
     },
 };
 
+pub const release_info_type: TypeInfo = .{
+    .id = .custom,
+    .name = "Uush.ReleaseInfo",
+    .summary = "Installed uush version and latest GitHub release metadata.",
+    .default_props = &.{ "CurrentVersion", "LatestVersion", "UpdateAvailable", "ReleaseUrl", "Source" },
+    .properties = &.{
+        .{ .name = "CurrentVersion", .type_name = "String", .doc = "Installed uush version string" },
+        .{ .name = "LatestVersion", .type_name = "String", .doc = "Latest GitHub release tag" },
+        .{ .name = "UpdateAvailable", .type_name = "Bool", .doc = "True when LatestVersion is newer than CurrentVersion" },
+        .{ .name = "ReleaseUrl", .type_name = "String", .doc = "URL to the GitHub release page" },
+        .{ .name = "Source", .type_name = "String", .doc = "Data source (github, cache, cache-fallback, or none)" },
+    },
+};
+
 pub const ricing_type_infos = [_]*const TypeInfo{
     &prompt_info_type,
     &hook_info_type,
     &user_alias_type,
     &zoxide_entry_type,
+    &release_info_type,
 };
 
 // --- Registered Ricing Cmdlets ---
@@ -88,6 +106,7 @@ pub const ricing_cmdlets = [_]CmdletInfo{
             .{ .name = "Config", .type_name = "String", .doc = "Path to Oh-My-Posh config file" },
             .{ .name = "Osc133", .type_name = "String", .doc = "Enable/disable OSC 133 shell integration (on|off)" },
             .{ .name = "Osc7", .type_name = "String", .doc = "Enable/disable OSC 7 CWD reporting (on|off)" },
+            .{ .name = "DarkMatter", .type_name = "String", .doc = "Enable/disable DarkMatter OSC 7337 object stream (on|off)" },
             .{ .name = "Banner", .type_name = "String", .doc = "Enable/disable startup banner (on|off)" },
         },
         .output_type = .custom,
@@ -180,6 +199,18 @@ pub const ricing_cmdlets = [_]CmdletInfo{
         .example = "Get-Hook -Event ChPwd",
     },
     .{
+        .verb = .Get,
+        .noun = "UushRelease",
+        .full_name = "Get-UushRelease",
+        .aliases = &.{"uush-update"},
+        .summary = "Checks GitHub for the latest uush release, refreshes cache, and returns release metadata.",
+        .params = &.{
+            .{ .name = "Cached", .type_name = "Switch", .doc = "Read cached release metadata only without contacting GitHub" },
+        },
+        .output_type = .custom,
+        .example = "Get-UushRelease -Cached",
+    },
+    .{
         .verb = .Invoke,
         .noun = "Zoxide",
         .full_name = "Invoke-Zoxide",
@@ -255,6 +286,7 @@ pub const PromptConfig = struct {
     omp_config: ?[]u8 = null,
     osc133: bool = true,
     osc7: bool = true,
+    darkmatter_osc: bool = false,
     show_banner: bool = true,
     starship_available: bool = false,
     zoxide_available: bool = false,
@@ -268,10 +300,25 @@ pub const PromptConfig = struct {
                 zoxide_enabled = false;
             }
         }
+        var dm_detected = false;
+        if (environ.get("DARKMATTER")) |raw| {
+            if (raw.len > 0 and !std.ascii.eqlIgnoreCase(raw, "0") and !std.ascii.eqlIgnoreCase(raw, "false")) {
+                dm_detected = true;
+            }
+        }
+        if (environ.get("TERM_PROGRAM")) |tp| {
+            if (std.ascii.eqlIgnoreCase(tp, "DarkMatter")) dm_detected = true;
+        }
+        if (environ.get("UUSH_NO_DARKMATTER")) |raw| {
+            if (raw.len > 0 and !std.ascii.eqlIgnoreCase(raw, "0") and !std.ascii.eqlIgnoreCase(raw, "false")) {
+                dm_detected = false;
+            }
+        }
         var cfg: PromptConfig = .{
             .allocator = allocator,
             .starship_available = isExecutableInPath(environ.get("PATH"), "starship"),
             .zoxide_available = zoxide_enabled,
+            .darkmatter_osc = dm_detected,
         };
 
         if (environ.get("UUSH_PROMPT")) |raw_mode| {
@@ -1029,13 +1076,14 @@ fn parseNameValueArgs(args: []const Arg) ?NameValuePair {
 }
 
 fn makePromptValue(allocator: std.mem.Allocator, prompt_cfg: *const PromptConfig) !Value {
-    const fields = try allocator.alloc(Field, 6);
+    const fields = try allocator.alloc(Field, 7);
     fields[0] = .{ .name = "Mode", .value = .{ .string = try allocator.dupe(u8, prompt_cfg.mode.asText()) } };
     fields[1] = .{ .name = "StarshipDetected", .value = .{ .bool_val = prompt_cfg.starship_available } };
     fields[2] = .{ .name = "CustomCommand", .value = .{ .string = try allocator.dupe(u8, prompt_cfg.custom_cmd orelse "") } };
     fields[3] = .{ .name = "Osc133", .value = .{ .bool_val = prompt_cfg.osc133 } };
     fields[4] = .{ .name = "Osc7", .value = .{ .bool_val = prompt_cfg.osc7 } };
-    fields[5] = .{ .name = "Banner", .value = .{ .bool_val = prompt_cfg.show_banner } };
+    fields[5] = .{ .name = "DarkMatter", .value = .{ .bool_val = prompt_cfg.darkmatter_osc } };
+    fields[6] = .{ .name = "Banner", .value = .{ .bool_val = prompt_cfg.show_banner } };
     return .{ .object = .{ .type_info = &prompt_info_type, .fields = fields } };
 }
 
@@ -1306,6 +1354,9 @@ pub fn execute(
         if (findNamedValue(args, "Osc7", null)) |v| {
             if (parseBoolToggle(v)) |b| prompt_cfg.osc7 = b;
         }
+        if (findNamedValue(args, "DarkMatter", null)) |v| {
+            if (parseBoolToggle(v)) |b| prompt_cfg.darkmatter_osc = b;
+        }
         if (findNamedValue(args, "Banner", null)) |v| {
             if (parseBoolToggle(v)) |b| prompt_cfg.show_banner = b;
         }
@@ -1397,6 +1448,46 @@ pub fn execute(
 
     if (std.ascii.eqlIgnoreCase(full_name, "Get-Zoxide")) {
         return try cmdGetZoxide(allocator, io, environ, args);
+    }
+
+    if (std.ascii.eqlIgnoreCase(full_name, "Get-UushRelease")) {
+        const cached_only = hasSwitch(args, "Cached");
+        const current_str = try std.fmt.allocPrint(allocator, "v{s}", .{build_options.version});
+        const cache_path_opt = update.cachePath(allocator, environ) catch null;
+
+        var latest: []const u8 = "";
+        var url: []const u8 = update.default_releases_url;
+        var source: []const u8 = "none";
+
+        if (!cached_only) {
+            if (update.fetchLatestRelease(allocator, io, environ)) |live| {
+                latest = live.latest;
+                url = live.url;
+                source = "github";
+                if (cache_path_opt) |cp| {
+                    update.writeCacheAtomic(allocator, io, cp, live.latest, live.url, live.checked_at) catch {};
+                }
+            }
+        }
+
+        if (latest.len == 0) {
+            if (cache_path_opt) |cp| {
+                if (update.readCache(allocator, io, cp)) |cached| {
+                    latest = cached.latest;
+                    url = cached.url;
+                    source = if (cached_only) "cache" else "cache-fallback";
+                }
+            }
+        }
+
+        const update_avail = latest.len > 0 and update.isNewerVersion(latest, build_options.version);
+        const fields = try allocator.alloc(Field, 5);
+        fields[0] = .{ .name = "CurrentVersion", .value = .{ .string = current_str } };
+        fields[1] = .{ .name = "LatestVersion", .value = .{ .string = latest } };
+        fields[2] = .{ .name = "UpdateAvailable", .value = .{ .bool_val = update_avail } };
+        fields[3] = .{ .name = "ReleaseUrl", .value = .{ .string = url } };
+        fields[4] = .{ .name = "Source", .value = .{ .string = source } };
+        return try makeSingleSlice(allocator, .{ .object = .{ .type_info = &release_info_type, .fields = fields } });
     }
 
     return null;

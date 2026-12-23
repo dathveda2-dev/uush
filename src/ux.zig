@@ -359,6 +359,388 @@ pub fn complete(
     };
 }
 
+// =============================================================================
+// 2b. PSReadLine-style Ctrl+Space Contextual Completion Menu
+// =============================================================================
+
+pub const MenuCandidate = struct {
+    insert_text: []const u8,
+    label: []const u8,
+    meta: []const u8,
+    doc: []const u8,
+};
+
+pub const MenuCompletionResult = struct {
+    replace_start: usize,
+    replace_end: usize,
+    candidates: []const MenuCandidate,
+
+    pub fn deinit(self: MenuCompletionResult, allocator: std.mem.Allocator) void {
+        for (self.candidates) |c| {
+            allocator.free(c.insert_text);
+            allocator.free(c.label);
+            allocator.free(c.meta);
+            allocator.free(c.doc);
+        }
+        allocator.free(self.candidates);
+    }
+};
+
+fn freeMenuCandidates(allocator: std.mem.Allocator, list: *std.ArrayList(MenuCandidate)) void {
+    for (list.items) |c| {
+        allocator.free(c.insert_text);
+        allocator.free(c.label);
+        allocator.free(c.meta);
+        allocator.free(c.doc);
+    }
+    list.deinit(allocator);
+}
+
+fn containsMenuInsertIgnoreCase(list: []const MenuCandidate, needle: []const u8) bool {
+    for (list) |item| {
+        if (std.ascii.eqlIgnoreCase(item.insert_text, needle)) return true;
+    }
+    return false;
+}
+
+fn appendUniqueMenuCandidate(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(MenuCandidate),
+    insert_text: []const u8,
+    label: []const u8,
+    meta: []const u8,
+    doc: []const u8,
+) !void {
+    if (containsMenuInsertIgnoreCase(list.items, insert_text)) return;
+    const i_dup = try allocator.dupe(u8, insert_text);
+    errdefer allocator.free(i_dup);
+    const l_dup = try allocator.dupe(u8, label);
+    errdefer allocator.free(l_dup);
+    const m_dup = try allocator.dupe(u8, meta);
+    errdefer allocator.free(m_dup);
+    const d_dup = try allocator.dupe(u8, doc);
+    errdefer allocator.free(d_dup);
+    try list.append(allocator, .{
+        .insert_text = i_dup,
+        .label = l_dup,
+        .meta = m_dup,
+        .doc = d_dup,
+    });
+}
+
+fn isAfterPropertyMenuParam(stage_before_word: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, stage_before_word, " \t");
+    if (trimmed.len == 0) return false;
+    var start = trimmed.len;
+    while (start > 0 and !std.ascii.isWhitespace(trimmed[start - 1])) {
+        start -= 1;
+    }
+    const prev_tok = trimmed[start..];
+    return std.ascii.eqlIgnoreCase(prev_tok, "-Property") or
+        std.ascii.eqlIgnoreCase(prev_tok, "-Sort") or
+        std.ascii.eqlIgnoreCase(prev_tok, "-GroupBy");
+}
+
+fn isParamAlreadyUsed(stage_before_word: []const u8, param: types.ParamInfo) bool {
+    var it = std.mem.tokenizeAny(u8, stage_before_word, " \t");
+    _ = it.next(); // skip cmdlet name
+    while (it.next()) |tok| {
+        if (tok.len >= 2 and tok[0] == '-') {
+            const flag = tok[1..];
+            if (std.ascii.eqlIgnoreCase(flag, param.name)) return true;
+            if (param.short) |sh| {
+                if (flag.len == 1 and flag[0] == sh) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn looksLikeExplicitPath(prefix: []const u8) bool {
+    if (prefix.len == 0) return false;
+    return std.mem.startsWith(u8, prefix, "./") or
+        std.mem.startsWith(u8, prefix, "../") or
+        std.mem.startsWith(u8, prefix, "~/") or
+        prefix[0] == '/' or
+        std.mem.indexOfScalar(u8, prefix, '/') != null;
+}
+
+fn builtinVarDoc(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "$?")) return "True if the previous command exited with 0";
+    if (std.ascii.eqlIgnoreCase(name, "$LASTEXITCODE")) return "Numeric exit code of the previous command";
+    if (std.ascii.eqlIgnoreCase(name, "$PWD")) return "Current working directory path";
+    if (std.ascii.eqlIgnoreCase(name, "$HOME")) return "User home directory path";
+    if (std.ascii.eqlIgnoreCase(name, "$UushVersion")) return "Active uush shell version string";
+    return "Built-in shell variable";
+}
+
+fn menuLessThanIgnoreCase(_: void, a: MenuCandidate, b: MenuCandidate) bool {
+    return std.ascii.orderIgnoreCase(a.label, b.label) == .lt;
+}
+
+/// Rich contextual candidate collector for the PSReadLine-style Ctrl+Space menu.
+/// Returns candidates with display label, type/kind meta tag, and doc description.
+pub fn collectMenuCandidates(
+    allocator: std.mem.Allocator,
+    io: Io,
+    src: CompletionSource,
+    line: []const u8,
+    cursor: usize,
+) !MenuCompletionResult {
+    const clamped_cursor = @min(cursor, line.len);
+    const before = line[0..clamped_cursor];
+
+    var word_start = before.len;
+    while (word_start > 0 and !isWordBreak(before[word_start - 1])) {
+        word_start -= 1;
+    }
+    const prefix = before[word_start..];
+    const ctx = analyzePipelineContext(before, word_start);
+
+    var results: std.ArrayList(MenuCandidate) = .empty;
+    errdefer freeMenuCandidates(allocator, &results);
+
+    // (1) `$_.<Property>` inside script blocks
+    if (prefix.len >= 3 and std.ascii.eqlIgnoreCase(prefix[0..3], "$_.")) {
+        const prop_prefix = prefix[3..];
+        if (resolveUpstreamType(src, ctx.prev_stages)) |type_info| {
+            for (type_info.properties) |prop| {
+                if (startsWithIgnoreCase(prop.name, prop_prefix)) {
+                    const ins = try std.fmt.allocPrint(allocator, "$_.{s}", .{prop.name});
+                    defer allocator.free(ins);
+                    try appendUniqueMenuCandidate(allocator, &results, ins, prop.name, prop.type_name, prop.doc);
+                }
+            }
+        }
+        return .{
+            .replace_start = word_start,
+            .replace_end = clamped_cursor,
+            .candidates = try results.toOwnedSlice(allocator),
+        };
+    }
+
+    // (2) `-Property <Prop>` / `-Sort <Prop>` / `-GroupBy <Prop>`
+    if (!ctx.is_cmd_pos and isAfterPropertyMenuParam(ctx.stage_before_word)) {
+        var prop_replace_start = word_start;
+        var prop_prefix = prefix;
+        if (std.mem.lastIndexOfScalar(u8, prefix, ',')) |comma_idx| {
+            prop_replace_start = word_start + comma_idx + 1;
+            prop_prefix = prefix[comma_idx + 1 ..];
+        }
+        if (resolveUpstreamType(src, ctx.prev_stages)) |type_info| {
+            for (type_info.properties) |prop| {
+                if (startsWithIgnoreCase(prop.name, prop_prefix)) {
+                    try appendUniqueMenuCandidate(allocator, &results, prop.name, prop.name, prop.type_name, prop.doc);
+                }
+            }
+        }
+        return .{
+            .replace_start = prop_replace_start,
+            .replace_end = clamped_cursor,
+            .candidates = try results.toOwnedSlice(allocator),
+        };
+    }
+
+    // (3) `$env:<VAR>`
+    if (prefix.len >= 5 and std.ascii.eqlIgnoreCase(prefix[0..5], "$env:")) {
+        const env_prefix = prefix[5..];
+        var it = src.environ.iterator();
+        while (it.next()) |entry| {
+            if (startsWithIgnoreCase(entry.key_ptr.*, env_prefix)) {
+                const ins = try std.fmt.allocPrint(allocator, "$env:{s}", .{entry.key_ptr.*});
+                defer allocator.free(ins);
+                const val = entry.value_ptr.*;
+                const doc = if (val.len > 64) val[0..64] else val;
+                try appendUniqueMenuCandidate(allocator, &results, ins, entry.key_ptr.*, "Env", doc);
+            }
+        }
+        std.mem.sort(MenuCandidate, results.items, {}, menuLessThanIgnoreCase);
+        return .{
+            .replace_start = word_start,
+            .replace_end = clamped_cursor,
+            .candidates = try results.toOwnedSlice(allocator),
+        };
+    }
+
+    // (4) `$<var>` (session vars + built-ins)
+    if (prefix.len >= 1 and prefix[0] == '$') {
+        const var_prefix = prefix[1..];
+        for (src.session_vars) |sv| {
+            const bare = if (sv.len > 0 and sv[0] == '$') sv[1..] else sv;
+            if (startsWithIgnoreCase(bare, var_prefix)) {
+                const ins = try std.fmt.allocPrint(allocator, "${s}", .{bare});
+                defer allocator.free(ins);
+                try appendUniqueMenuCandidate(allocator, &results, ins, ins, "Var", "Session variable");
+            }
+        }
+        for (builtin_vars) |bv| {
+            const bare = bv[1..];
+            if (startsWithIgnoreCase(bare, var_prefix)) {
+                try appendUniqueMenuCandidate(allocator, &results, bv, bv, "Builtin", builtinVarDoc(bv));
+            }
+        }
+        return .{
+            .replace_start = word_start,
+            .replace_end = clamped_cursor,
+            .candidates = try results.toOwnedSlice(allocator),
+        };
+    }
+
+    // (5) Command position (cmdlets -> aliases -> user aliases -> $PATH executables)
+    if (ctx.is_cmd_pos) {
+        for (src.cmdlet_lists) |list| {
+            for (list) |cmd| {
+                if (startsWithIgnoreCase(cmd.full_name, prefix)) {
+                    try appendUniqueMenuCandidate(allocator, &results, cmd.full_name, cmd.full_name, @tagName(cmd.verb), cmd.summary);
+                }
+            }
+        }
+        if (prefix.len > 0 or results.items.len == 0) {
+            for (src.cmdlet_lists) |list| {
+                for (list) |cmd| {
+                    for (cmd.aliases) |al| {
+                        if (startsWithIgnoreCase(al, prefix)) {
+                            const meta = try std.fmt.allocPrint(allocator, "Alias -> {s}", .{cmd.full_name});
+                            defer allocator.free(meta);
+                            try appendUniqueMenuCandidate(allocator, &results, al, al, meta, cmd.summary);
+                        }
+                    }
+                }
+            }
+            for (src.user_aliases) |ua| {
+                if (startsWithIgnoreCase(ua, prefix)) {
+                    try appendUniqueMenuCandidate(allocator, &results, ua, ua, "UserAlias", "User-defined alias");
+                }
+            }
+            var exes: std.ArrayList([]const u8) = .empty;
+            defer {
+                for (exes.items) |e| allocator.free(e);
+                exes.deinit(allocator);
+            }
+            try collectPathExecutables(allocator, io, src.environ, prefix, &exes);
+            for (exes.items) |e| {
+                try appendUniqueMenuCandidate(allocator, &results, e, e, "Exe", "Executable in PATH");
+            }
+        }
+        return .{
+            .replace_start = word_start,
+            .replace_end = clamped_cursor,
+            .candidates = try results.toOwnedSlice(allocator),
+        };
+    }
+
+    // (6) Explicit path token (`./`, `../`, `/`, `~/`, or contains `/`)
+    if (looksLikeExplicitPath(prefix)) {
+        var paths: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (paths.items) |p| allocator.free(p);
+            paths.deinit(allocator);
+        }
+        try collectPathEntries(allocator, io, src.environ, prefix, &paths);
+        std.mem.sort([]const u8, paths.items, {}, lessThanIgnoreCase);
+        for (paths.items) |p| {
+            const is_dir = std.mem.endsWith(u8, p, "/");
+            const meta = if (is_dir) "Dir" else "File";
+            const doc = if (is_dir) "Directory" else "File path";
+            try appendUniqueMenuCandidate(allocator, &results, p, p, meta, doc);
+        }
+        return .{
+            .replace_start = word_start,
+            .replace_end = clamped_cursor,
+            .candidates = try results.toOwnedSlice(allocator),
+        };
+    }
+
+    // (7) Cmdlet parameters (when typing `-...` OR right after a known cmdlet with trailing space)
+    const cmd_name = firstToken(ctx.stage_before_word);
+    if (prefix.len >= 1 and prefix[0] == '-') {
+        const p_prefix = prefix[1..];
+        if (findCmdletInLists(cmd_name, src.cmdlet_lists)) |info| {
+            for (info.params) |p| {
+                const match_long = startsWithIgnoreCase(p.name, p_prefix);
+                const match_short = p_prefix.len == 1 and p.short != null and std.ascii.toLower(p.short.?) == std.ascii.toLower(p_prefix[0]);
+                if (match_long or match_short) {
+                    const ins = try std.fmt.allocPrint(allocator, "-{s}", .{p.name});
+                    defer allocator.free(ins);
+                    const meta = if (p.short) |sh|
+                        try std.fmt.allocPrint(allocator, "{s} (-{c})", .{ p.type_name, sh })
+                    else
+                        try allocator.dupe(u8, p.type_name);
+                    defer allocator.free(meta);
+                    try appendUniqueMenuCandidate(allocator, &results, ins, ins, meta, p.doc);
+                }
+            }
+        }
+        return .{
+            .replace_start = word_start,
+            .replace_end = clamped_cursor,
+            .candidates = try results.toOwnedSlice(allocator),
+        };
+    }
+
+    // Get-Help / help cmdlet arg
+    if (std.ascii.eqlIgnoreCase(cmd_name, "Get-Help") or std.ascii.eqlIgnoreCase(cmd_name, "help")) {
+        for (src.cmdlet_lists) |list| {
+            for (list) |cmd| {
+                if (startsWithIgnoreCase(cmd.full_name, prefix)) {
+                    try appendUniqueMenuCandidate(allocator, &results, cmd.full_name, cmd.full_name, @tagName(cmd.verb), cmd.summary);
+                }
+            }
+        }
+        if (results.items.len > 0) {
+            return .{
+                .replace_start = word_start,
+                .replace_end = clamped_cursor,
+                .candidates = try results.toOwnedSlice(allocator),
+            };
+        }
+    }
+
+    // Trailing space after known cmdlet: show all unused -Params with type + doc!
+    if (prefix.len == 0) {
+        if (findCmdletInLists(cmd_name, src.cmdlet_lists)) |info| {
+            for (info.params) |p| {
+                if (isParamAlreadyUsed(ctx.stage_before_word, p)) continue;
+                const ins = try std.fmt.allocPrint(allocator, "-{s}", .{p.name});
+                defer allocator.free(ins);
+                const meta = if (p.short) |sh|
+                    try std.fmt.allocPrint(allocator, "{s} (-{c})", .{ p.type_name, sh })
+                else
+                    try allocator.dupe(u8, p.type_name);
+                defer allocator.free(meta);
+                try appendUniqueMenuCandidate(allocator, &results, ins, ins, meta, p.doc);
+            }
+            if (results.items.len > 0) {
+                return .{
+                    .replace_start = word_start,
+                    .replace_end = clamped_cursor,
+                    .candidates = try results.toOwnedSlice(allocator),
+                };
+            }
+        }
+    }
+
+    // (8) Fallback: filesystem path entries
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (paths.items) |p| allocator.free(p);
+        paths.deinit(allocator);
+    }
+    try collectPathEntries(allocator, io, src.environ, prefix, &paths);
+    std.mem.sort([]const u8, paths.items, {}, lessThanIgnoreCase);
+    for (paths.items) |p| {
+        const is_dir = std.mem.endsWith(u8, p, "/");
+        const meta = if (is_dir) "Dir" else "File";
+        const doc = if (is_dir) "Directory" else "File path";
+        try appendUniqueMenuCandidate(allocator, &results, p, p, meta, doc);
+    }
+    return .{
+        .replace_start = word_start,
+        .replace_end = clamped_cursor,
+        .candidates = try results.toOwnedSlice(allocator),
+    };
+}
+
 const PipelineContext = struct {
     is_cmd_pos: bool,
     stage_before_word: []const u8,
@@ -404,6 +786,14 @@ fn analyzePipelineContext(before: []const u8, word_start: usize) PipelineContext
             '|' => {
                 if (brace_depth == 0) {
                     stage_start = i + 1;
+                }
+            },
+            '&' => {
+                if (brace_depth == 0 and i + 1 < word_start and before[i + 1] == '&') {
+                    stmt_start = i + 2;
+                    stage_start = i + 2;
+                    i += 1;
+                    continue;
                 }
             },
             else => {},
@@ -1304,6 +1694,9 @@ pub const InteractiveEditor = struct {
                     }
                     try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
+                0 => { // Ctrl+Space: PowerShell PSReadLine-style contextual completion menu
+                    try self.runCompletionMenu(stdin_fd, &buf, &cursor, split.active, stdout, src, opts.use_color, opts.rprompt);
+                },
                 9 => { // Tab: context-aware completion
                     try self.handleTab(&buf, &cursor, split.active, stdout, src, opts.use_color, opts.rprompt);
                 },
@@ -1512,6 +1905,149 @@ pub const InteractiveEditor = struct {
         }
     }
 
+    /// Interactive PSReadLine-style Ctrl+Space contextual completion menu.
+    /// Draws a compact menu + 1-line detail tooltip bar below the prompt, supports
+    /// arrow/Tab/Shift+Tab navigation, live typing filter, Enter accept, and Esc cancel.
+    fn runCompletionMenu(
+        self: *InteractiveEditor,
+        stdin_fd: posix.fd_t,
+        buf: *std.ArrayList(u8),
+        cursor: *usize,
+        active_prompt: []const u8,
+        stdout: *Io.Writer,
+        src: CompletionSource,
+        use_color: bool,
+        rprompt: ?[]const u8,
+    ) !void {
+        const max_vis_rows: usize = 8;
+        var selected: usize = 0;
+        var scroll_top: usize = 0;
+
+        while (true) {
+            const menu = try collectMenuCandidates(self.allocator, self.io, src, buf.items, cursor.*);
+            defer menu.deinit(self.allocator);
+
+            if (menu.candidates.len == 0) {
+                try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                return;
+            }
+
+            if (selected >= menu.candidates.len) selected = menu.candidates.len - 1;
+            if (selected < scroll_top) scroll_top = selected;
+            if (selected >= scroll_top + max_vis_rows) scroll_top = selected - max_vis_rows + 1;
+
+            try renderCompletionMenu(
+                stdout,
+                active_prompt,
+                buf.items,
+                cursor.*,
+                src.cmdlet_lists,
+                use_color,
+                rprompt,
+                menu.candidates,
+                selected,
+                scroll_top,
+                max_vis_rows,
+            );
+
+            const b = readByte(stdin_fd) orelse {
+                try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                return;
+            };
+
+            switch (b) {
+                '\r', '\n' => { // Accept selected candidate into prompt
+                    const choice = menu.candidates[selected].insert_text;
+                    try replaceRange(self.allocator, buf, cursor, menu.replace_start, menu.replace_end, choice);
+                    const needs_space = !std.mem.endsWith(u8, choice, "/") and
+                        (cursor.* == buf.items.len or buf.items[cursor.*] != ' ');
+                    if (needs_space) {
+                        try buf.insert(self.allocator, cursor.*, ' ');
+                        cursor.* += 1;
+                    }
+                    try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                    return;
+                },
+                3, 7 => { // Ctrl+C / Ctrl+G: cancel menu
+                    try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                    return;
+                },
+                0, 9 => { // Ctrl+Space / Tab: next candidate
+                    selected = (selected + 1) % menu.candidates.len;
+                },
+                127, 8 => { // Backspace: delete and re-filter live
+                    if (cursor.* > 0) {
+                        cursor.* = prevCharBoundary(buf.items, cursor.*);
+                        deleteCharAt(buf, cursor.*);
+                        selected = 0;
+                        scroll_top = 0;
+                    } else {
+                        try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                        return;
+                    }
+                },
+                27 => { // Escape or ANSI arrow / Shift+Tab
+                    const b1 = readByteTimeout(stdin_fd, 40) orelse {
+                        try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                        return;
+                    };
+                    if (b1 != '[' and b1 != 'O') {
+                        try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                        return;
+                    }
+                    const b2 = readByteTimeout(stdin_fd, 40) orelse {
+                        try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                        return;
+                    };
+                    switch (b2) {
+                        'A', 'Z' => { // Up / Shift+Tab
+                            selected = if (selected == 0) menu.candidates.len - 1 else selected - 1;
+                        },
+                        'B' => { // Down
+                            selected = (selected + 1) % menu.candidates.len;
+                        },
+                        'D' => { // Left: page up
+                            selected -|= max_vis_rows;
+                        },
+                        'C' => { // Right: page down
+                            selected = @min(menu.candidates.len - 1, selected + max_vis_rows);
+                        },
+                        else => {
+                            try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                            return;
+                        },
+                    }
+                },
+                else => {
+                    if (b >= 32 and b < 127) {
+                        try buf.insert(self.allocator, cursor.*, b);
+                        cursor.* += 1;
+                        selected = 0;
+                        scroll_top = 0;
+                    } else if (b >= 0xC0) {
+                        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch continue;
+                        var utf8_buf: [4]u8 = undefined;
+                        utf8_buf[0] = b;
+                        var k: usize = 1;
+                        var ok = true;
+                        while (k < seq_len) : (k += 1) {
+                            utf8_buf[k] = readByte(stdin_fd) orelse {
+                                ok = false;
+                                break;
+                            };
+                        }
+                        if (ok) {
+                            try buf.insertSlice(self.allocator, cursor.*, utf8_buf[0..seq_len]);
+                            cursor.* += seq_len;
+                            selected = 0;
+                            scroll_top = 0;
+                        }
+                    }
+                },
+            }
+        }
+    }
+
     fn handleTab(
         self: *InteractiveEditor,
         buf: *std.ArrayList(u8),
@@ -1562,6 +2098,212 @@ fn readByte(fd: posix.fd_t) ?u8 {
     const n = std.os.linux.read(fd, &b, 1);
     if (@as(isize, @bitCast(n)) <= 0) return null;
     return b[0];
+}
+
+fn readByteTimeout(fd: posix.fd_t, timeout_ms: i32) ?u8 {
+    var pfd = [_]std.os.linux.pollfd{.{
+        .fd = fd,
+        .events = std.os.linux.POLL.IN,
+        .revents = 0,
+    }};
+    const rc = std.os.linux.poll(&pfd, 1, timeout_ms);
+    if (@as(isize, @bitCast(rc)) <= 0) return null;
+    if ((pfd[0].revents & std.os.linux.POLL.IN) == 0) return null;
+    return readByte(fd);
+}
+
+fn writeTruncated(writer: *Io.Writer, text: []const u8, max_cols: usize) !usize {
+    var used: usize = 0;
+    var i: usize = 0;
+    while (i < text.len and used < max_cols) {
+        const ch = text[i];
+        if (ch == '\r' or ch == '\n' or ch == '\t') {
+            try writer.writeByte(' ');
+            used += 1;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(ch) catch 1;
+        const end = @min(i + seq_len, text.len);
+        try writer.writeAll(text[i..end]);
+        used += 1;
+        i = end;
+    }
+    return used;
+}
+
+fn clearCompletionMenu(
+    stdout: *Io.Writer,
+    prompt_text: []const u8,
+    line: []const u8,
+    cursor: usize,
+    cmdlet_lists: []const []const CmdletInfo,
+    use_color: bool,
+    rprompt: ?[]const u8,
+) !void {
+    try stdout.writeAll("\r\n\x1b[J\x1b[1A");
+    try redraw(stdout, prompt_text, line, cursor, cmdlet_lists, use_color, rprompt, false, false);
+}
+
+fn renderCompletionMenu(
+    stdout: *Io.Writer,
+    prompt_text: []const u8,
+    line: []const u8,
+    cursor: usize,
+    cmdlet_lists: []const []const CmdletInfo,
+    use_color: bool,
+    rprompt: ?[]const u8,
+    candidates: []const MenuCandidate,
+    selected: usize,
+    scroll_top: usize,
+    max_vis_rows: usize,
+) !void {
+    const term_cols: usize = if (format.getTerminalCols()) |c| @max(@as(usize, 40), c) else 96;
+    const max_w = if (term_cols > 1) term_cols - 1 else term_cols;
+
+    const vis_count = @min(max_vis_rows, candidates.len - scroll_top);
+    const vis = candidates[scroll_top .. scroll_top + vis_count];
+
+    // Compute aligned column widths across visible rows
+    var label_w: usize = 0;
+    var meta_w: usize = 0;
+    for (vis) |cand| {
+        label_w = @max(label_w, visualWidth(cand.label));
+        meta_w = @max(meta_w, visualWidth(cand.meta));
+    }
+    label_w = @min(label_w, @min(@as(usize, 30), max_w / 3));
+    meta_w = @min(meta_w, @min(@as(usize, 20), max_w / 4));
+
+    // Redraw prompt line cleanly without flushing yet
+    try stdout.writeAll("\r\x1b[2K");
+    try stdout.writeAll(prompt_text);
+    try writeHighlighted(stdout, line, cmdlet_lists, use_color);
+    const prompt_w = visualWidth(prompt_text);
+    const line_w = visualWidth(line);
+    const target_col = prompt_w + visualWidth(line[0..cursor]);
+    if (rprompt) |rp| {
+        const rp_w = visualWidth(rp);
+        if (rp_w > 0 and prompt_w + line_w + 2 + rp_w <= term_cols) {
+            try writeSpaces(stdout, term_cols - (prompt_w + line_w + rp_w));
+            try stdout.writeAll(rp);
+        }
+    }
+
+    // Move below prompt and clear stale lines
+    try stdout.writeAll("\r\n\x1b[J");
+
+    // Draw visible candidate rows
+    for (vis, 0..) |cand, i| {
+        const abs_idx = scroll_top + i;
+        const is_sel = (abs_idx == selected);
+        var col: usize = 0;
+
+        if (is_sel and use_color) {
+            try stdout.writeAll("\x1b[48;5;57;97;1m"); // UU-Matter violet highlight
+        }
+        try stdout.writeAll(if (is_sel) " ❯ " else "   ");
+        col += 3;
+
+        if (!is_sel and use_color) try stdout.writeAll(SyntaxAnsi.cmdlet);
+        const lw = try writeTruncated(stdout, cand.label, @min(label_w, max_w -| col));
+        col += lw;
+        if (lw < label_w and col < max_w) {
+            const pad = @min(label_w - lw, max_w - col);
+            try writeSpaces(stdout, pad);
+            col += pad;
+        }
+        if (!is_sel and use_color) try stdout.writeAll(SyntaxAnsi.reset);
+
+        if (col + 2 < max_w and meta_w > 0) {
+            try stdout.writeAll("  ");
+            col += 2;
+            if (!is_sel and use_color) try stdout.writeAll(SyntaxAnsi.param);
+            if (col < max_w) {
+                try stdout.writeByte('[');
+                col += 1;
+            }
+            const mw = try writeTruncated(stdout, cand.meta, @min(meta_w, max_w -| col));
+            col += mw;
+            if (col < max_w) {
+                try stdout.writeByte(']');
+                col += 1;
+            }
+            if (!is_sel and use_color) try stdout.writeAll(SyntaxAnsi.reset);
+            if (mw < meta_w and col < max_w) {
+                const pad = @min(meta_w - mw, max_w - col);
+                try writeSpaces(stdout, pad);
+                col += pad;
+            }
+        }
+
+        if (cand.doc.len > 0 and col + 2 < max_w) {
+            try stdout.writeAll("  ");
+            col += 2;
+            if (!is_sel and use_color) try stdout.writeAll(SyntaxAnsi.dim);
+            const dw = try writeTruncated(stdout, cand.doc, max_w -| col);
+            col += dw;
+            if (!is_sel and use_color) try stdout.writeAll(SyntaxAnsi.reset);
+        }
+
+        if (is_sel and use_color) {
+            if (col < max_w) try writeSpaces(stdout, max_w - col);
+            try stdout.writeAll(SyntaxAnsi.reset);
+        }
+        try stdout.writeAll("\r\n");
+    }
+
+    // Bottom 1-line detail tooltip bar + scroll indicator
+    const cur = candidates[selected];
+    const hidden_below = candidates.len -| (scroll_top + vis_count);
+    var tcol: usize = 0;
+    if (use_color) try stdout.writeAll("\x1b[48;5;235;38;5;252m");
+    try stdout.writeAll(" ");
+    tcol += 1;
+    if (use_color) try stdout.writeAll("\x1b[38;5;141;1m");
+    tcol += try writeTruncated(stdout, cur.label, max_w -| tcol);
+    if (use_color) try stdout.writeAll("\x1b[0;48;5;235;38;5;81m");
+    if (tcol + 3 < max_w) {
+        try stdout.writeAll(" [");
+        tcol += 2;
+        tcol += try writeTruncated(stdout, cur.meta, max_w -| tcol);
+        if (tcol < max_w) {
+            try stdout.writeByte(']');
+            tcol += 1;
+        }
+    }
+    if (use_color) try stdout.writeAll("\x1b[38;5;250m");
+    if (cur.doc.len > 0 and tcol + 2 < max_w) {
+        try stdout.writeAll("  ");
+        tcol += 2;
+        var suffix_buf: [64]u8 = undefined;
+        const suffix = if (hidden_below > 0)
+            std.fmt.bufPrint(&suffix_buf, "  [{d}/{d} +{d} more]", .{ selected + 1, candidates.len, hidden_below }) catch ""
+        else
+            std.fmt.bufPrint(&suffix_buf, "  [{d}/{d}]", .{ selected + 1, candidates.len }) catch "";
+        const avail = max_w -| tcol;
+        const doc_budget = if (avail > suffix.len) avail - suffix.len else avail;
+        tcol += try writeTruncated(stdout, cur.doc, doc_budget);
+        if (use_color) try stdout.writeAll("\x1b[38;5;141m");
+        if (tcol + suffix.len <= max_w) {
+            const pad = max_w - (tcol + suffix.len);
+            if (pad > 0) {
+                try writeSpaces(stdout, pad);
+                tcol += pad;
+            }
+            try stdout.writeAll(suffix);
+            tcol += suffix.len;
+        }
+    }
+    if (tcol < max_w) try writeSpaces(stdout, max_w - tcol);
+    if (use_color) try stdout.writeAll(SyntaxAnsi.reset);
+
+    // Move cursor back up to prompt row and restore edit column
+    const lines_up = 1 + vis_count;
+    try stdout.print("\x1b[{d}A\r", .{lines_up});
+    if (target_col > 0) {
+        try stdout.print("\x1b[{d}C", .{target_col});
+    }
+    try stdout.flush();
 }
 
 fn writePrefixRaw(writer: *Io.Writer, prefix: []const u8) !void {
@@ -1725,6 +2467,9 @@ const test_cmdlets = [_]CmdletInfo{
         .summary = "Lists files",
         .params = &.{
             .{ .name = "Path", .short = 'p', .type_name = "String", .doc = "Target path" },
+            .{ .name = "Recurse", .short = 'r', .type_name = "Switch", .doc = "Recursively traverse subdirectories" },
+            .{ .name = "Force", .short = 'f', .type_name = "Switch", .doc = "Include hidden files" },
+            .{ .name = "Filter", .type_name = "String", .doc = "Wildcard name filter" },
         },
         .output_type = .file_item,
         .example = "Get-ChildItem",
@@ -2154,4 +2899,100 @@ test "renderHighlighted highlights &&, ||, $(, ) as operators" {
     try std.testing.expect(std.mem.indexOf(u8, highlighted, SyntaxAnsi.cmdlet ++ "Get-Process" ++ SyntaxAnsi.reset) != null);
     try std.testing.expect(std.mem.indexOf(u8, highlighted, SyntaxAnsi.cmdlet ++ "ls" ++ SyntaxAnsi.reset) != null);
     try std.testing.expectEqual(visualWidth(line), visualWidth(highlighted));
+}
+
+fn findMenuCand(cands: []const MenuCandidate, label: []const u8) ?MenuCandidate {
+    for (cands) |c| {
+        if (std.mem.eql(u8, c.label, label)) return c;
+    }
+    return null;
+}
+
+test "collectMenuCandidates provides contextual params, properties, and cmdlets with docs" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const lists = [_][]const CmdletInfo{&test_cmdlets};
+    const type_list = [_]*const TypeInfo{&test_process_type};
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("TEST_VAR", "hello");
+    const src: CompletionSource = .{
+        .cmdlet_lists = &lists,
+        .type_infos = &type_list,
+        .session_vars = &.{"myObj"},
+        .environ = &env,
+    };
+
+    // (a) Trailing space after known cmdlet lists all params with types & docs
+    {
+        const line = "Get-ChildItem ";
+        const res = try collectMenuCandidates(alloc, io, src, line, line.len);
+        defer res.deinit(alloc);
+        const rec = findMenuCand(res.candidates, "-Recurse").?;
+        try std.testing.expectEqualStrings("-Recurse", rec.insert_text);
+        try std.testing.expectEqualStrings("Switch (-r)", rec.meta);
+        try std.testing.expectEqualStrings("Recursively traverse subdirectories", rec.doc);
+        try std.testing.expect(findMenuCand(res.candidates, "-Force") != null);
+        try std.testing.expect(findMenuCand(res.candidates, "-Filter") != null);
+        try std.testing.expect(findMenuCand(res.candidates, "-Path") != null);
+    }
+
+    // (a2) Already-used flags are excluded when listing trailing-space params
+    {
+        const line = "Get-ChildItem -Recurse ";
+        const res = try collectMenuCandidates(alloc, io, src, line, line.len);
+        defer res.deinit(alloc);
+        try std.testing.expect(findMenuCand(res.candidates, "-Recurse") == null);
+        try std.testing.expect(findMenuCand(res.candidates, "-Force") != null);
+    }
+
+    // (b) Prefix narrows params (`-r` -> `-Recurse`)
+    {
+        const line = "Get-ChildItem -r";
+        const res = try collectMenuCandidates(alloc, io, src, line, line.len);
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), res.candidates.len);
+        try std.testing.expectEqualStrings("-Recurse", res.candidates[0].insert_text);
+    }
+
+    // (c) Inside `$_.` lists upstream Linux.Process properties with type + doc
+    {
+        const line = "Get-Process | Where-Object { $_.";
+        const res = try collectMenuCandidates(alloc, io, src, line, line.len);
+        defer res.deinit(alloc);
+        const pid_c = findMenuCand(res.candidates, "Pid").?;
+        try std.testing.expectEqualStrings("$_.Pid", pid_c.insert_text);
+        try std.testing.expect(pid_c.meta.len > 0);
+        try std.testing.expect(findMenuCand(res.candidates, "Name") != null);
+        try std.testing.expect(findMenuCand(res.candidates, "MemoryBytes") != null);
+    }
+
+    // (c2) After `-Property ` on piped cmdlet lists upstream properties
+    {
+        const line = "Get-Process | Sort-Object -Property ";
+        const res = try collectMenuCandidates(alloc, io, src, line, line.len);
+        defer res.deinit(alloc);
+        try std.testing.expect(findMenuCand(res.candidates, "MemoryBytes") != null);
+        try std.testing.expect(findMenuCand(res.candidates, "Name") != null);
+    }
+
+    // (d) Command position lists matching cmdlets with summaries
+    {
+        const line = "Get-";
+        const res = try collectMenuCandidates(alloc, io, src, line, line.len);
+        defer res.deinit(alloc);
+        const gp = findMenuCand(res.candidates, "Get-Process").?;
+        try std.testing.expectEqualStrings("Lists processes", gp.doc);
+        try std.testing.expect(findMenuCand(res.candidates, "Get-ChildItem") != null);
+    }
+
+    // (e) Variable position
+    {
+        const line = "Write-Output $env:TEST";
+        const res = try collectMenuCandidates(alloc, io, src, line, line.len);
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), res.candidates.len);
+        try std.testing.expectEqualStrings("$env:TEST_VAR", res.candidates[0].insert_text);
+        try std.testing.expectEqualStrings("Env", res.candidates[0].meta);
+    }
 }

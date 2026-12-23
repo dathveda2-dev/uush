@@ -499,6 +499,36 @@ pub fn expandLine(
             continue;
         }
 
+        if (!in_single and !in_double and c == '~') {
+            const at_start_boundary = i == 0 or
+                std.ascii.isWhitespace(line[i - 1]) or
+                line[i - 1] == '=' or
+                line[i - 1] == ':' or
+                line[i - 1] == '(' or
+                line[i - 1] == ',';
+            const next_is_slash = (i + 1 < line.len and line[i + 1] == '/');
+            const at_end_boundary = (i + 1 == line.len) or
+                next_is_slash or
+                std.ascii.isWhitespace(line[i + 1]) or
+                line[i + 1] == '|' or
+                line[i + 1] == ';' or
+                line[i + 1] == ')' or
+                line[i + 1] == ',';
+            if (at_start_boundary and at_end_boundary) {
+                if (environ.get("HOME")) |home| {
+                    if (home.len > 0) {
+                        const trimmed = if (next_is_slash and home.len > 1 and home[home.len - 1] == '/')
+                            home[0 .. home.len - 1]
+                        else
+                            home;
+                        try out.appendSlice(allocator, trimmed);
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
         if (!in_single and c == '$' and i + 1 < line.len) {
             const next_ch = line[i + 1];
 
@@ -1734,6 +1764,67 @@ test "expandLine handles env, automatic vars, single quotes, $_, and $var.Prop" 
     // $var.Prop expansion
     const e5 = try expandLine(a, "name=$app.Name ver=\"$app.Version\"", &vars, &env, 0, "/");
     try std.testing.expectEqualStrings("name=uush ver=\"2\"", e5);
+}
+
+test "expandLine expands unquoted tilde and Get-ChildItem ~ works" {
+    const alloc = std.testing.allocator;
+    var vars = VarStore.init(alloc);
+    defer vars.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", "/home/alice");
+
+    // Bare ~ and ~/...
+    try std.testing.expectEqualStrings("Get-ChildItem /home/alice", try expandLine(a, "Get-ChildItem ~", &vars, &env, 0, "/tmp"));
+    try std.testing.expectEqualStrings("Get-ChildItem /home/alice/AI_directory", try expandLine(a, "Get-ChildItem ~/AI_directory", &vars, &env, 0, "/tmp"));
+    try std.testing.expectEqualStrings("/home/alice/.bashrc", try expandLine(a, "~/.bashrc", &vars, &env, 0, "/tmp"));
+    try std.testing.expectEqualStrings("Get-ChildItem -Path=/home/alice/docs", try expandLine(a, "Get-ChildItem -Path=~/docs", &vars, &env, 0, "/tmp"));
+    try std.testing.expectEqualStrings("Get-ChildItem -Path:/home/alice/docs", try expandLine(a, "Get-ChildItem -Path:~/docs", &vars, &env, 0, "/tmp"));
+
+    // Quoted ~ must remain literal
+    try std.testing.expectEqualStrings("echo \"~\" '~/x'", try expandLine(a, "echo \"~\" '~/x'", &vars, &env, 0, "/tmp"));
+
+    // Non-boundary ~ and ~user must remain literal
+    try std.testing.expectEqualStrings("git show HEAD~1 foo~bar a/~/b ~bob", try expandLine(a, "git show HEAD~1 foo~bar a/~/b ~bob", &vars, &env, 0, "/tmp"));
+
+    // Trailing slash on HOME avoids double slash
+    try env.put("HOME", "/home/alice/");
+    try std.testing.expectEqualStrings("Get-Content /home/alice/.bashrc", try expandLine(a, "Get-Content ~/.bashrc", &vars, &env, 0, "/tmp"));
+
+    // Unset HOME leaves ~ untouched
+    var empty_env = std.process.Environ.Map.init(alloc);
+    defer empty_env.deinit();
+    try std.testing.expectEqualStrings("Get-ChildItem ~", try expandLine(a, "Get-ChildItem ~", &vars, &empty_env, 0, "/tmp"));
+
+    // End-to-end Get-ChildItem ~ through expandLine + parsePipeline + providers_fs
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tilde_probe.txt", .data = "ok\n" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &path_buf);
+    const home_path = try a.dupe(u8, path_buf[0..len]);
+    try env.put("HOME", home_path);
+
+    const expanded = try expandLine(a, "Get-ChildItem ~", &vars, &env, 0, "/");
+    const stages = try parser.parsePipeline(a, expanded);
+    try std.testing.expectEqual(@as(usize, 1), stages.len);
+    const providers_fs = @import("providers_fs.zig");
+    const items = (try providers_fs.execute(a, io, stages[0].name, "Get-ChildItem", stages[0].args, &.{})).?;
+    var found = false;
+    for (items) |it| {
+        if (it == .object) {
+            if (it.object.getField("Name")) |nv| {
+                if (nv == .string and std.mem.eql(u8, nv.string, "tilde_probe.txt")) found = true;
+            }
+        }
+    }
+    try std.testing.expect(found);
 }
 
 test "Measure-Object normal, empty stream, and non-numeric" {

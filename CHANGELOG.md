@@ -6,9 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Added GitHub Actions CI (`ci.yml`) and portable `x86_64-linux` release workflow (`release.yml`).
-- Added GitHub Issue Forms, PR template, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`.
-- Added starter configuration `examples/uushrc.example` and non-intrusive `install.sh`.
+## [0.7.0] - 2026-12-23
+
+### Added
+- **Bare-Metal Multi-Threaded `Get-ChildItem` (`ls` / `dir` / `gci`) Engine (`src/providers_fs.zig`):**
+  - Direct single-buffer fast-path (`fastFlatChildItem` + `scanFlatDirLinux`) for non-recursive `ls` eliminating per-entry `Value`/`Field` heap cloning, with pre-stat `-Filter`/`Where-Object` filtering, fast struct sorting, and zero-alloc direct table/JSON rendering.
+  - Cooperative 16-thread work-stealing directory sizer (`computeDirSizeLinux`) with raw `getdents64`, relative `openat(dir_fd, name)`, lazy `stx.nlink > 1` hardlink dedup, and Pass-1 subdirectory fan-out that aborts capped trees (`> 16,384` entries) before wasting `statx` calls (**8.8× faster** on `/usr` and multi-repo workspaces).
+  - Cache-line-isolated (`align(64)`) recursive streaming (`parallelStreamChildItem`) with thread-local emitted counters (zero per-file atomic contention), relative `openat` pre-opened DFS descriptors, and hoisted path prefixes (**~20× faster** than GNU `ls -lR`, **1.6× faster** than `fd` on filtered recursive searches).
+  - Also available as a standalone zero-dependency CLI tool: [`uu-find` (`uufind`)](https://github.com/dathveda2-dev/uu-find).
+- **Interactive Tab Completion Menu (`src/ux.zig`):** Contextual Fish/Zsh-style candidate menu with live cmdlet, parameter, and property documentation.
+- **DarkMatter Object Protocol (`src/format.zig`):** Framed `OSC 7337;obj;...` structured JSON emission for DarkMatter terminal integration.
+- **Background Update Checker (`src/update.zig`):** Non-blocking cached GitHub release check (`--check-update-bg`) with silent up-to-date startup and concise upgrade notice when newer releases are available.
+- **Native Zoxide Integration (`src/ricing.zig`):** `z`, `zi`, typed `Get-Zoxide`/`zq`, automatic directory tracking on `cd`, and `cd -` / `$OLDPWD`.
+
+### Changed
+- Enabled multi-threaded executable builds in `build.zig` (`single_threaded = false`) for parallel filesystem engines.
+- Bumped reflected version to `0.7.0` (208 Linux-native cmdlets across 17 modules) and expanded `tests/gauntlet.py` to 140 checks.
 
 ## [0.6.0] - 2026-12-22
 
