@@ -559,7 +559,7 @@ def test_pty_interactive():
     try:
         cache_file = os.path.join(tmp_cache_dir, "release_check.json")
         now_ts = int(time.time())
-        for label, ver, expect_notice in [("current", "v0.7.0", False), ("newer", "v9.9.9", True)]:
+        for label, ver, expect_notice in [("current", "v0.7.1", False), ("newer", "v9.9.9", True)]:
             with open(cache_file, "w") as f:
                 json.dump({
                     "latest": ver,
@@ -715,7 +715,7 @@ def test_v03_cmdlet_suite():
         # 5.7 Extra: Get-Host, Format-Hex, Base64, Test-Json, Get-Thermal, Get-PciDevice, Get-UsbDevice
         r = run_c("Get-Host | ConvertTo-Json")
         gh = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("Get-Host reports uush v0.7.0 / Zig 0.17.1", r.returncode == 0 and len(gh) == 1 and gh[0].get("Name") == "uush", f"out={r.stdout}")
+        check("Get-Host reports uush v0.7.1 / Zig 0.17.1", r.returncode == 0 and len(gh) == 1 and gh[0].get("Name") == "uush", f"out={r.stdout}")
 
         r = run_c("ConvertTo-Base64 'UU-Matter' | ConvertFrom-Base64 | ConvertTo-Json")
         check("ConvertTo-Base64 | ConvertFrom-Base64 round-trip", r.returncode == 0 and json.loads(r.stdout) == ["UU-Matter"], f"out={r.stdout}")
@@ -785,7 +785,7 @@ def test_v05_200_cmdlet_suite():
 
         r = run_c("$UushVersion | ConvertTo-Json")
         pv = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
-        check("$UushVersion reports v0.7.0 / 208 cmdlets", r.returncode == 0 and len(pv) == 1 and pv[0].get("Version") == "0.7.0" and pv[0].get("CmdletCount") == 208, f"out={r.stdout}")
+        check("$UushVersion reports v0.7.1 / 208 cmdlets", r.returncode == 0 and len(pv) == 1 and pv[0].get("Version") == "0.7.1" and pv[0].get("CmdletCount") == 208, f"out={r.stdout}")
 
         r = run_c("Get-Command -Module Uush.LinuxHw | Get-Count")
         check("Get-Command -Module Uush.LinuxHw | Get-Count == 10", r.returncode == 0 and r.stdout.strip() == "10", f"out={r.stdout!r}")
@@ -1026,7 +1026,7 @@ def test_v06_linux_shell_and_ricing():
             "`uush <script>`, `source`, `--version`, and `--help` all work cleanly",
             r_script.returncode == 0 and "script_ran_ok" in r_script.stdout
             and r_src.returncode == 0 and "script_ran_ok" in r_src.stdout
-            and r_ver.returncode == 0 and "0.7.0" in r_ver.stdout
+            and r_ver.returncode == 0 and "0.7.1" in r_ver.stdout
             and r_hlp.returncode == 0 and "Usage:" in r_hlp.stdout,
             f"script={r_script.stdout!r} src={r_src.stdout!r} ver={r_ver.stdout!r}",
         )

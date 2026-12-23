@@ -577,7 +577,7 @@ fn cmdGetHost(allocator: std.mem.Allocator) ![]const Value {
 
     const fields = try allocator.alloc(Field, 6);
     fields[0] = .{ .name = "Name", .value = .{ .string = "uush" } };
-    fields[1] = .{ .name = "Version", .value = .{ .string = "0.7.0" } };
+    fields[1] = .{ .name = "Version", .value = .{ .string = "0.7.1" } };
     fields[2] = .{ .name = "ZigVersion", .value = .{ .string = "0.17.1" } };
     fields[3] = .{ .name = "TerminalCols", .value = .{ .uint_val = cols } };
     fields[4] = .{ .name = "Pid", .value = .{ .int_val = pid } };
@@ -1221,7 +1221,7 @@ test "Get-Host returns host metadata" {
     const obj = res[0].object;
     try std.testing.expectEqual(types.TypeId.host_info, obj.type_info.id);
     try std.testing.expectEqualStrings("uush", obj.getField("Name").?.string);
-    try std.testing.expectEqualStrings("0.7.0", obj.getField("Version").?.string);
+    try std.testing.expectEqualStrings("0.7.1", obj.getField("Version").?.string);
     try std.testing.expectEqualStrings("0.17.1", obj.getField("ZigVersion").?.string);
     try std.testing.expect(obj.getField("Pid").?.int_val > 0);
     try std.testing.expectEqualStrings("https://github.com/dathveda2-dev/uush", obj.getField("Repo").?.string);

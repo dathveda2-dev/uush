@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-23
+
+### Fixed
+- **Multi-row wrapped line editing (`src/ux.zig`):** Track physical `cursor_row` and `max_row` across `redraw()`, `renderCompletionMenu()`, `clearCompletionMenu()`, `redrawSearch()`, `handleTab()`, Enter, and Ctrl+C so editing or backspacing commands longer than the terminal width clears and redraws cleanly in place without duplicating lines into scrollback.
+- Added exact column-multiple (`end_col % cols == 0`) xterm deferred-wrap resolution and multi-row cursor movement for Left/Right/Home/End/Ctrl+A/Ctrl+E, plus unit test coverage.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
