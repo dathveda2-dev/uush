@@ -1575,9 +1575,11 @@ pub const InteractiveEditor = struct {
         var hist_idx: usize = self.history.len();
         var saved_current: ?[]u8 = null;
         defer if (saved_current) |s| self.allocator.free(s);
+        var draw_state: RedrawState = .{};
 
         try redraw(
             stdout,
+            &draw_state,
             split.active,
             buf.items,
             cursor,
@@ -1590,6 +1592,7 @@ pub const InteractiveEditor = struct {
 
         while (true) {
             const b = readByte(stdin_fd) orelse {
+                try draw_state.moveToEndRow(stdout);
                 try stdout.writeAll("\r\n");
                 try stdout.flush();
                 buf.deinit(self.allocator);
@@ -1598,13 +1601,16 @@ pub const InteractiveEditor = struct {
 
             switch (b) {
                 '\r', '\n' => {
+                    try draw_state.moveToEndRow(stdout);
                     try stdout.writeAll("\r\n");
                     if (opts.emit_osc133) try stdout.writeAll("\x1b]133;C\x07");
                     try stdout.flush();
                     return try buf.toOwnedSlice(self.allocator);
                 },
                 3 => { // Ctrl+C: cancel current line, stay in shell
+                    try draw_state.moveToEndRow(stdout);
                     try stdout.writeAll("^C\r\n");
+                    draw_state.reset();
                     if (split.prefix.len > 0) {
                         if (opts.emit_osc133) try stdout.writeAll("\x1b]133;A\x07");
                         try writePrefixRaw(stdout, split.prefix);
@@ -1615,6 +1621,7 @@ pub const InteractiveEditor = struct {
                     hist_idx = self.history.len();
                     try redraw(
                         stdout,
+                        &draw_state,
                         split.active,
                         buf.items,
                         cursor,
@@ -1627,6 +1634,7 @@ pub const InteractiveEditor = struct {
                 },
                 4 => { // Ctrl+D: EOF on empty line, else delete UTF-8 char under cursor
                     if (buf.items.len == 0) {
+                        try draw_state.moveToEndRow(stdout);
                         try stdout.writeAll("\r\n");
                         try stdout.flush();
                         buf.deinit(self.allocator);
@@ -1634,29 +1642,31 @@ pub const InteractiveEditor = struct {
                     }
                     if (cursor < buf.items.len) {
                         deleteCharAt(&buf, cursor);
-                        try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                        try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                     }
                 },
                 1 => { // Ctrl+A: start of line
                     cursor = 0;
-                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                    try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 5 => { // Ctrl+E: end of line
                     cursor = buf.items.len;
-                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                    try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 11 => { // Ctrl+K: kill to end of line
                     buf.shrinkRetainingCapacity(cursor);
-                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                    try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 12 => { // Ctrl+L: clear screen
                     try stdout.writeAll("\x1b[2J\x1b[H");
+                    draw_state.reset();
                     if (split.prefix.len > 0) {
                         if (opts.emit_osc133) try stdout.writeAll("\x1b]133;A\x07");
                         try writePrefixRaw(stdout, split.prefix);
                     }
                     try redraw(
                         stdout,
+                        &draw_state,
                         split.active,
                         buf.items,
                         cursor,
@@ -1668,20 +1678,21 @@ pub const InteractiveEditor = struct {
                     );
                 },
                 18 => { // Ctrl+R: interactive reverse-search
-                    const accepted = try self.runReverseSearch(stdin_fd, &buf, &cursor, split.active, stdout, src.cmdlet_lists, opts.use_color);
+                    const accepted = try self.runReverseSearch(stdin_fd, &buf, &cursor, &draw_state, split.active, stdout, src.cmdlet_lists, opts.use_color);
                     if (accepted) {
+                        try draw_state.moveToEndRow(stdout);
                         try stdout.writeAll("\r\n");
                         if (opts.emit_osc133) try stdout.writeAll("\x1b]133;C\x07");
                         try stdout.flush();
                         return try buf.toOwnedSlice(self.allocator);
                     }
                     hist_idx = self.history.len();
-                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                    try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 21 => { // Ctrl+U: kill whole line
                     buf.clearRetainingCapacity();
                     cursor = 0;
-                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                    try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 23 => { // Ctrl+W: delete previous word
                     while (cursor > 0 and std.ascii.isWhitespace(buf.items[cursor - 1])) {
@@ -1692,19 +1703,19 @@ pub const InteractiveEditor = struct {
                         cursor = prevCharBoundary(buf.items, cursor);
                         deleteCharAt(&buf, cursor);
                     }
-                    try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                    try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                 },
                 0 => { // Ctrl+Space: PowerShell PSReadLine-style contextual completion menu
-                    try self.runCompletionMenu(stdin_fd, &buf, &cursor, split.active, stdout, src, opts.use_color, opts.rprompt);
+                    try self.runCompletionMenu(stdin_fd, &buf, &cursor, &draw_state, split.active, stdout, src, opts.use_color, opts.rprompt);
                 },
                 9 => { // Tab: context-aware completion
-                    try self.handleTab(&buf, &cursor, split.active, stdout, src, opts.use_color, opts.rprompt);
+                    try self.handleTab(&buf, &cursor, &draw_state, split.active, stdout, src, opts.use_color, opts.rprompt);
                 },
                 127, 8 => { // Backspace (never deletes into prompt)
                     if (cursor > 0) {
                         cursor = prevCharBoundary(buf.items, cursor);
                         deleteCharAt(&buf, cursor);
-                        try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                        try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                     }
                 },
                 27 => { // Escape sequence
@@ -1723,7 +1734,7 @@ pub const InteractiveEditor = struct {
                                 buf.clearRetainingCapacity();
                                 try buf.appendSlice(self.allocator, self.history.get(hist_idx));
                                 cursor = buf.items.len;
-                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                                try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         'B' => { // Down arrow
@@ -1736,48 +1747,48 @@ pub const InteractiveEditor = struct {
                                     try buf.appendSlice(self.allocator, self.history.get(hist_idx));
                                 }
                                 cursor = buf.items.len;
-                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                                try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         'C' => { // Right arrow
                             if (cursor < buf.items.len) {
                                 cursor = nextCharBoundary(buf.items, cursor);
-                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                                try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         'D' => { // Left arrow
                             if (cursor > 0) {
                                 cursor = prevCharBoundary(buf.items, cursor);
-                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                                try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         'H' => { // Home
                             cursor = 0;
-                            try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                            try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                         },
                         'F' => { // End
                             cursor = buf.items.len;
-                            try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                            try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                         },
                         '3' => { // Delete (`ESC [ 3 ~`)
                             const b3 = readByte(stdin_fd) orelse continue;
                             if (b3 == '~' and cursor < buf.items.len) {
                                 deleteCharAt(&buf, cursor);
-                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                                try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         '1' => { // Home (`ESC [ 1 ~`)
                             const b3 = readByte(stdin_fd) orelse continue;
                             if (b3 == '~') {
                                 cursor = 0;
-                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                                try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         '4' => { // End (`ESC [ 4 ~`)
                             const b3 = readByte(stdin_fd) orelse continue;
                             if (b3 == '~') {
                                 cursor = buf.items.len;
-                                try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                                try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                             }
                         },
                         else => {},
@@ -1787,7 +1798,7 @@ pub const InteractiveEditor = struct {
                     if (b >= 32 and b < 127) {
                         try buf.insert(self.allocator, cursor, b);
                         cursor += 1;
-                        try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                        try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                     } else if (b >= 0xC0) {
                         // UTF-8 multi-byte sequence
                         const seq_len = std.unicode.utf8ByteSequenceLength(b) catch continue;
@@ -1804,7 +1815,7 @@ pub const InteractiveEditor = struct {
                         if (ok) {
                             try buf.insertSlice(self.allocator, cursor, utf8_buf[0..seq_len]);
                             cursor += seq_len;
-                            try redraw(stdout, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
+                            try redraw(stdout, &draw_state, split.active, buf.items, cursor, src.cmdlet_lists, opts.use_color, opts.rprompt, false, false);
                         }
                     }
                 },
@@ -1819,6 +1830,7 @@ pub const InteractiveEditor = struct {
         stdin_fd: posix.fd_t,
         buf: *std.ArrayList(u8),
         cursor: *usize,
+        draw_state: *RedrawState,
         prompt_text: []const u8,
         stdout: *Io.Writer,
         cmdlet_lists: []const []const CmdletInfo,
@@ -1835,7 +1847,7 @@ pub const InteractiveEditor = struct {
             const matched_line = if (match_idx) |idx| self.history.get(idx) else buf.items;
             const failing = query.items.len > 0 and match_idx == null;
 
-            try redrawSearch(stdout, query.items, matched_line, failing, cmdlet_lists, use_color);
+            try redrawSearch(stdout, draw_state, query.items, matched_line, failing, cmdlet_lists, use_color);
 
             const b = readByte(stdin_fd) orelse return false;
             switch (b) {
@@ -1913,6 +1925,7 @@ pub const InteractiveEditor = struct {
         stdin_fd: posix.fd_t,
         buf: *std.ArrayList(u8),
         cursor: *usize,
+        draw_state: *RedrawState,
         active_prompt: []const u8,
         stdout: *Io.Writer,
         src: CompletionSource,
@@ -1928,7 +1941,7 @@ pub const InteractiveEditor = struct {
             defer menu.deinit(self.allocator);
 
             if (menu.candidates.len == 0) {
-                try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                try clearCompletionMenu(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
                 return;
             }
 
@@ -1938,6 +1951,7 @@ pub const InteractiveEditor = struct {
 
             try renderCompletionMenu(
                 stdout,
+                draw_state,
                 active_prompt,
                 buf.items,
                 cursor.*,
@@ -1951,7 +1965,7 @@ pub const InteractiveEditor = struct {
             );
 
             const b = readByte(stdin_fd) orelse {
-                try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                try clearCompletionMenu(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
                 return;
             };
 
@@ -1965,11 +1979,11 @@ pub const InteractiveEditor = struct {
                         try buf.insert(self.allocator, cursor.*, ' ');
                         cursor.* += 1;
                     }
-                    try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                    try clearCompletionMenu(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
                     return;
                 },
                 3, 7 => { // Ctrl+C / Ctrl+G: cancel menu
-                    try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                    try clearCompletionMenu(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
                     return;
                 },
                 0, 9 => { // Ctrl+Space / Tab: next candidate
@@ -1982,21 +1996,21 @@ pub const InteractiveEditor = struct {
                         selected = 0;
                         scroll_top = 0;
                     } else {
-                        try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                        try clearCompletionMenu(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
                         return;
                     }
                 },
                 27 => { // Escape or ANSI arrow / Shift+Tab
                     const b1 = readByteTimeout(stdin_fd, 40) orelse {
-                        try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                        try clearCompletionMenu(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
                         return;
                     };
                     if (b1 != '[' and b1 != 'O') {
-                        try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                        try clearCompletionMenu(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
                         return;
                     }
                     const b2 = readByteTimeout(stdin_fd, 40) orelse {
-                        try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                        try clearCompletionMenu(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
                         return;
                     };
                     switch (b2) {
@@ -2013,7 +2027,7 @@ pub const InteractiveEditor = struct {
                             selected = @min(menu.candidates.len - 1, selected + max_vis_rows);
                         },
                         else => {
-                            try clearCompletionMenu(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
+                            try clearCompletionMenu(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt);
                             return;
                         },
                     }
@@ -2052,6 +2066,7 @@ pub const InteractiveEditor = struct {
         self: *InteractiveEditor,
         buf: *std.ArrayList(u8),
         cursor: *usize,
+        draw_state: *RedrawState,
         active_prompt: []const u8,
         stdout: *Io.Writer,
         src: CompletionSource,
@@ -2072,7 +2087,7 @@ pub const InteractiveEditor = struct {
                 try buf.insert(self.allocator, cursor.*, ' ');
                 cursor.* += 1;
             }
-            try redraw(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt, false, false);
+            try redraw(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt, false, false);
             return;
         }
 
@@ -2081,6 +2096,7 @@ pub const InteractiveEditor = struct {
             try replaceRange(self.allocator, buf, cursor, comp.replace_start, comp.replace_end, lcp);
         }
 
+        try draw_state.moveToEndRow(stdout);
         try stdout.writeAll("\r\n");
         if (use_color) try stdout.writeAll(SyntaxAnsi.cmdlet);
         for (comp.candidates, 0..) |cand, i| {
@@ -2089,7 +2105,33 @@ pub const InteractiveEditor = struct {
         }
         if (use_color) try stdout.writeAll(SyntaxAnsi.reset);
         try stdout.writeAll("\r\n");
-        try redraw(stdout, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt, false, false);
+        draw_state.reset();
+        try redraw(stdout, draw_state, active_prompt, buf.items, cursor.*, src.cmdlet_lists, use_color, rprompt, false, false);
+    }
+};
+
+/// Tracks multi-row terminal cursor geometry relative to the prompt's starting row so
+/// wrapped long commands redraw cleanly in place without duplicating lines on Backspace.
+const RedrawState = struct {
+    cursor_row: usize = 0,
+    max_row: usize = 0,
+
+    fn reset(self: *RedrawState) void {
+        self.cursor_row = 0;
+        self.max_row = 0;
+    }
+
+    fn moveToPromptStartAndClear(self: *const RedrawState, stdout: *Io.Writer) !void {
+        if (self.cursor_row > 0) {
+            try stdout.print("\x1b[{d}A", .{self.cursor_row});
+        }
+        try stdout.writeAll("\r\x1b[J");
+    }
+
+    fn moveToEndRow(self: *const RedrawState, stdout: *Io.Writer) !void {
+        if (self.max_row > self.cursor_row) {
+            try stdout.print("\x1b[{d}B", .{self.max_row - self.cursor_row});
+        }
     }
 };
 
@@ -2134,6 +2176,7 @@ fn writeTruncated(writer: *Io.Writer, text: []const u8, max_cols: usize) !usize 
 
 fn clearCompletionMenu(
     stdout: *Io.Writer,
+    state: *RedrawState,
     prompt_text: []const u8,
     line: []const u8,
     cursor: usize,
@@ -2141,12 +2184,12 @@ fn clearCompletionMenu(
     use_color: bool,
     rprompt: ?[]const u8,
 ) !void {
-    try stdout.writeAll("\r\n\x1b[J\x1b[1A");
-    try redraw(stdout, prompt_text, line, cursor, cmdlet_lists, use_color, rprompt, false, false);
+    try redraw(stdout, state, prompt_text, line, cursor, cmdlet_lists, use_color, rprompt, false, false);
 }
 
 fn renderCompletionMenu(
     stdout: *Io.Writer,
+    state: *RedrawState,
     prompt_text: []const u8,
     line: []const u8,
     cursor: usize,
@@ -2158,7 +2201,8 @@ fn renderCompletionMenu(
     scroll_top: usize,
     max_vis_rows: usize,
 ) !void {
-    const term_cols: usize = if (format.getTerminalCols()) |c| @max(@as(usize, 40), c) else 96;
+    const raw_cols = format.getTerminalCols();
+    const term_cols: usize = if (raw_cols) |c| @max(@as(usize, 40), c) else 96;
     const max_w = if (term_cols > 1) term_cols - 1 else term_cols;
 
     const vis_count = @min(max_vis_rows, candidates.len - scroll_top);
@@ -2174,22 +2218,34 @@ fn renderCompletionMenu(
     label_w = @min(label_w, @min(@as(usize, 30), max_w / 3));
     meta_w = @min(meta_w, @min(@as(usize, 20), max_w / 4));
 
-    // Redraw prompt line cleanly without flushing yet
-    try stdout.writeAll("\r\x1b[2K");
+    // Move back to prompt start row and clear all wrapped rows + previous menu
+    try state.moveToPromptStartAndClear(stdout);
     try stdout.writeAll(prompt_text);
     try writeHighlighted(stdout, line, cmdlet_lists, use_color);
     const prompt_w = visualWidth(prompt_text);
     const line_w = visualWidth(line);
+    const end_col = prompt_w + line_w;
     const target_col = prompt_w + visualWidth(line[0..cursor]);
+
+    var drew_rprompt = false;
     if (rprompt) |rp| {
         const rp_w = visualWidth(rp);
         if (rp_w > 0 and prompt_w + line_w + 2 + rp_w <= term_cols) {
             try writeSpaces(stdout, term_cols - (prompt_w + line_w + rp_w));
             try stdout.writeAll(rp);
+            drew_rprompt = true;
         }
     }
 
-    // Move below prompt and clear stale lines
+    const wrap_cols: usize = raw_cols orelse term_cols;
+    if (!drew_rprompt and wrap_cols > 0 and end_col > 0 and (end_col % wrap_cols) == 0) {
+        try stdout.writeAll("\r\n");
+    }
+    const end_row: usize = if (drew_rprompt or wrap_cols == 0) 0 else end_col / wrap_cols;
+    const target_row: usize = if (drew_rprompt or wrap_cols == 0) 0 else target_col / wrap_cols;
+    const target_x: usize = if (drew_rprompt or wrap_cols == 0) target_col else target_col % wrap_cols;
+
+    // Move below wrapped prompt and clear stale lines
     try stdout.writeAll("\r\n\x1b[J");
 
     // Draw visible candidate rows
@@ -2297,12 +2353,18 @@ fn renderCompletionMenu(
     if (tcol < max_w) try writeSpaces(stdout, max_w - tcol);
     if (use_color) try stdout.writeAll(SyntaxAnsi.reset);
 
-    // Move cursor back up to prompt row and restore edit column
-    const lines_up = 1 + vis_count;
-    try stdout.print("\x1b[{d}A\r", .{lines_up});
-    if (target_col > 0) {
-        try stdout.print("\x1b[{d}C", .{target_col});
+    // Move cursor back up to target wrapped row and restore edit column
+    const bottom_row = end_row + 1 + vis_count;
+    const lines_up = bottom_row - target_row;
+    if (lines_up > 0) {
+        try stdout.print("\x1b[{d}A", .{lines_up});
     }
+    try stdout.writeByte('\r');
+    if (target_x > 0) {
+        try stdout.print("\x1b[{d}C", .{target_x});
+    }
+    state.cursor_row = target_row;
+    state.max_row = bottom_row;
     try stdout.flush();
 }
 
@@ -2332,6 +2394,7 @@ fn writeSpaces(writer: *Io.Writer, count: usize) !void {
 
 fn redraw(
     stdout: *Io.Writer,
+    state: *RedrawState,
     prompt_text: []const u8,
     line: []const u8,
     cursor: usize,
@@ -2341,7 +2404,36 @@ fn redraw(
     emit_osc133_a: bool,
     emit_osc133_b: bool,
 ) !void {
-    try stdout.writeAll("\r\x1b[2K");
+    try redrawWithCols(
+        stdout,
+        state,
+        prompt_text,
+        line,
+        cursor,
+        cmdlet_lists,
+        use_color,
+        rprompt,
+        emit_osc133_a,
+        emit_osc133_b,
+        format.getTerminalCols(),
+    );
+}
+
+fn redrawWithCols(
+    stdout: *Io.Writer,
+    state: *RedrawState,
+    prompt_text: []const u8,
+    line: []const u8,
+    cursor: usize,
+    cmdlet_lists: []const []const CmdletInfo,
+    use_color: bool,
+    rprompt: ?[]const u8,
+    emit_osc133_a: bool,
+    emit_osc133_b: bool,
+    term_cols_opt: ?usize,
+) !void {
+    // Return to row 0 of the active prompt and clear all wrapped lines below it!
+    try state.moveToPromptStartAndClear(stdout);
     if (emit_osc133_a) try stdout.writeAll("\x1b]133;A\x07");
     try stdout.writeAll(prompt_text);
     if (emit_osc133_b) try stdout.writeAll("\x1b]133;B\x07");
@@ -2349,13 +2441,14 @@ fn redraw(
 
     const prompt_w = visualWidth(prompt_text);
     const line_w = visualWidth(line);
+    const end_col = prompt_w + line_w;
     const target_col = prompt_w + visualWidth(line[0..cursor]);
 
     var drew_rprompt = false;
     if (rprompt) |rp| {
         const rp_w = visualWidth(rp);
         if (rp_w > 0) {
-            if (format.getTerminalCols()) |term_cols| {
+            if (term_cols_opt) |term_cols| {
                 if (prompt_w + line_w + 2 + rp_w <= term_cols) {
                     const gap = term_cols - (prompt_w + line_w + rp_w);
                     try writeSpaces(stdout, gap);
@@ -2372,32 +2465,75 @@ fn redraw(
         if (target_col > 0) {
             try stdout.print("\x1b[{d}C", .{target_col});
         }
+        state.cursor_row = 0;
+        state.max_row = 0;
+    } else if (term_cols_opt) |cols| {
+        if (cols > 0) {
+            // Resolve xterm deferred-wrap (xenl) unambiguously when end_col lands on an exact column multiple.
+            if (end_col > 0 and (end_col % cols) == 0) {
+                try stdout.writeAll("\r\n");
+            }
+            const end_row = end_col / cols;
+            const target_row = target_col / cols;
+            const target_x = target_col % cols;
+
+            if (end_row > target_row) {
+                try stdout.print("\x1b[{d}A", .{end_row - target_row});
+            }
+            try stdout.writeByte('\r');
+            if (target_x > 0) {
+                try stdout.print("\x1b[{d}C", .{target_x});
+            }
+            state.cursor_row = target_row;
+            state.max_row = end_row;
+        } else {
+            if (end_col > target_col) {
+                try stdout.print("\x1b[{d}D", .{end_col - target_col});
+            }
+            state.cursor_row = 0;
+            state.max_row = 0;
+        }
     } else {
-        const end_col = prompt_w + line_w;
         if (end_col > target_col) {
             try stdout.print("\x1b[{d}D", .{end_col - target_col});
         }
+        state.cursor_row = 0;
+        state.max_row = 0;
     }
     try stdout.flush();
 }
 
 fn redrawSearch(
     stdout: *Io.Writer,
+    state: *RedrawState,
     query: []const u8,
     matched_line: []const u8,
     failing: bool,
     cmdlet_lists: []const []const CmdletInfo,
     use_color: bool,
 ) !void {
-    try stdout.writeAll("\r\x1b[2K");
+    try state.moveToPromptStartAndClear(stdout);
+    const prefix_base: []const u8 = if (failing) "(failing reverse-i-search)'" else "(reverse-i-search)'";
     if (use_color) try stdout.writeAll(SyntaxAnsi.dim);
-    if (failing) {
-        try stdout.print("(failing reverse-i-search)'{s}': ", .{query});
-    } else {
-        try stdout.print("(reverse-i-search)'{s}': ", .{query});
-    }
+    try stdout.print("{s}{s}': ", .{ prefix_base, query });
     if (use_color) try stdout.writeAll(SyntaxAnsi.reset);
     try writeHighlighted(stdout, matched_line, cmdlet_lists, use_color);
+
+    const total_w = prefix_base.len + visualWidth(query) + 3 + visualWidth(matched_line);
+    if (format.getTerminalCols()) |cols| {
+        if (cols > 0) {
+            if (total_w > 0 and (total_w % cols) == 0) {
+                try stdout.writeAll("\r\n");
+            }
+            const end_row = total_w / cols;
+            state.cursor_row = end_row;
+            state.max_row = end_row;
+        } else {
+            state.reset();
+        }
+    } else {
+        state.reset();
+    }
     try stdout.flush();
 }
 
@@ -2995,4 +3131,54 @@ test "collectMenuCandidates provides contextual params, properties, and cmdlets 
         try std.testing.expectEqualStrings("$env:TEST_VAR", res.candidates[0].insert_text);
         try std.testing.expectEqualStrings("Env", res.candidates[0].meta);
     }
+}
+
+test "redrawWithCols tracks wrapped multi-row geometry and clears cleanly on Backspace" {
+    const alloc = std.testing.allocator;
+    const prompt = "> "; // 2 cols
+    const cols: usize = 20;
+    var state: RedrawState = .{};
+
+    // 1. Line wraps onto 3 rows: 2 + 43 = 45 cols -> end_row = 2, target_x = 5
+    var aw1: Io.Writer.Allocating = .init(alloc);
+    defer aw1.deinit();
+    const long_line = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // 43 chars
+    try redrawWithCols(&aw1.writer, &state, prompt, long_line, long_line.len, &.{}, false, null, false, false, cols);
+    try std.testing.expectEqual(@as(usize, 2), state.cursor_row);
+    try std.testing.expectEqual(@as(usize, 2), state.max_row);
+    try std.testing.expect(std.mem.startsWith(u8, aw1.written(), "\r\x1b[J"));
+
+    // 2. Backspace 5 chars -> 2 + 38 = 40 cols (EXACT column multiple!)
+    // Must first move UP 2 rows and clear (\x1b[2A\r\x1b[J), and emit \r\n to resolve deferred wrap
+    var aw2: Io.Writer.Allocating = .init(alloc);
+    defer aw2.deinit();
+    const exact_line = long_line[0..38]; // 2 + 38 = 40
+    try redrawWithCols(&aw2.writer, &state, prompt, exact_line, exact_line.len, &.{}, false, null, false, false, cols);
+    try std.testing.expect(std.mem.startsWith(u8, aw2.written(), "\x1b[2A\r\x1b[J"));
+    try std.testing.expect(std.mem.indexOf(u8, aw2.written(), "\r\n") != null);
+    try std.testing.expectEqual(@as(usize, 2), state.cursor_row);
+    try std.testing.expectEqual(@as(usize, 2), state.max_row);
+
+    // 3. Backspace 1 more char -> 2 + 37 = 39 cols -> shrinks back to row 1, col 19!
+    var aw3: Io.Writer.Allocating = .init(alloc);
+    defer aw3.deinit();
+    const shrunk_line = long_line[0..37]; // 2 + 37 = 39
+    try redrawWithCols(&aw3.writer, &state, prompt, shrunk_line, shrunk_line.len, &.{}, false, null, false, false, cols);
+    try std.testing.expect(std.mem.startsWith(u8, aw3.written(), "\x1b[2A\r\x1b[J"));
+    try std.testing.expectEqual(@as(usize, 1), state.cursor_row);
+    try std.testing.expectEqual(@as(usize, 1), state.max_row);
+
+    // 4. Move cursor to start of line (Ctrl+A, cursor = 0 -> target_row = 0, target_x = 2)
+    var aw4: Io.Writer.Allocating = .init(alloc);
+    defer aw4.deinit();
+    try redrawWithCols(&aw4.writer, &state, prompt, shrunk_line, 0, &.{}, false, null, false, false, cols);
+    try std.testing.expect(std.mem.startsWith(u8, aw4.written(), "\x1b[1A\r\x1b[J"));
+    try std.testing.expectEqual(@as(usize, 0), state.cursor_row);
+    try std.testing.expectEqual(@as(usize, 1), state.max_row);
+
+    // 5. moveToEndRow moves down 1 row before newline on Enter
+    var aw5: Io.Writer.Allocating = .init(alloc);
+    defer aw5.deinit();
+    try state.moveToEndRow(&aw5.writer);
+    try std.testing.expectEqualStrings("\x1b[1B", aw5.written());
 }
